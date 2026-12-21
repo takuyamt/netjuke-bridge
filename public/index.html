@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Netjuke-Bridge | NAS-D55HD コントローラー</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel2: #263348;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #22c55e;
+    --danger: #f43f5e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .container { max-width: 1000px; margin: 0 auto; padding: 16px; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 16px;
+  }
+  h1 { margin: 0; font-size: 1.25rem; display: flex; align-items: center; gap: 8px; }
+  .badge {
+    font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.connected { background: rgba(34,197,94,0.15); border-color: var(--accent2); color: #86efac; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px; margin-bottom: 16px;
+  }
+  .now-playing { display: flex; flex-direction: column; gap: 12px; }
+  .track-info { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .track-title { font-size: 1.15rem; font-weight: 700; }
+  .track-sub { font-size: 0.88rem; color: var(--muted); margin-top: 2px; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 14px; font-size: 0.9rem; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #334155; }
+  button.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700; }
+  button.primary:hover { background: #7dd3fc; }
+  button.active { background: rgba(56,189,248,0.2); border-color: var(--accent); color: var(--accent); }
+  .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.85rem; color: var(--muted); }
+  input[type="range"] { accent-color: var(--accent); width: 120px; }
+  .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+  .filter-bar select { flex: 1; min-width: 180px; max-width: 100%; }
+  select, input[type="text"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 0.95rem;
+  }
+  input[type="text"] { flex: 1; min-width: 200px; }
+  .meta-line { display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }
+  .track-list { max-height: 55vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .track-row {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    border-bottom: 1px solid rgba(51,65,85,0.6); cursor: pointer;
+  }
+  .track-row:last-child { border-bottom: none; }
+  .track-row:hover { background: rgba(56,189,248,0.08); }
+  .track-row.playing { background: rgba(56,189,248,0.16); }
+  .tr-main { flex: 1; min-width: 0; }
+  .tr-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tr-sub { font-size: 0.8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fmt {
+    font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; font-weight: 700;
+    background: var(--bg); color: var(--accent); border: 1px solid var(--border);
+  }
+  .dur { font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .btn-sm { padding: 4px 9px; font-size: 0.8rem; }
+  .queue-bar { margin-top: 8px; font-size: 0.82rem; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .hint { font-size: 0.82rem; color: var(--muted); background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>🎵 Netjuke-Bridge <span style="font-size:0.85rem;color:var(--muted);font-weight:400;">for NAS-D55HD</span></h1>
+    <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
+  </header>
+
+  <div id="connectHint" class="hint">
+    NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。
+  </div>
+
+  <div class="card now-playing">
+    <div class="track-info">
+      <div>
+        <div id="npTitle" class="track-title">停止中</div>
+        <div id="npSub" class="track-sub">下のリストから曲を選んで再生してください</div>
+      </div>
+      <div id="npTime" class="dur">00:00</div>
+    </div>
+    <div class="controls">
+      <button onclick="ctrl('prev')">⏮ 前</button>
+      <button id="playPauseBtn" class="primary" onclick="togglePlayPause()">▶ 再生</button>
+      <button onclick="ctrl('next')">⏭ 次</button>
+      <button onclick="ctrl('stop')">⏹ 停止</button>
+      <button id="shuffleBtn" onclick="ctrl('shuffle')">🔀 シャッフル</button>
+      <button onclick="shufflePlay()">🎲 おまかせ再生</button>
+      <div class="vol-wrap">
+        <span>🔊</span>
+        <input id="volSlider" type="range" min="0" max="100" value="85" oninput="setVol(this.value)" />
+        <span id="volVal">85%</span>
+      </div>
+    </div>
+    <div class="queue-bar">
+      <span id="queueInfo">キュー: 0 曲</span>
+      <button class="btn-sm" onclick="clearQueue()">キューをクリア</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="search-bar">
+      <select id="nasneSelect" onchange="onNasneChange()">
+        <option value="all">すべての nasne</option>
+        <option value="192.168.11.4">nasne-1 (192.168.11.4)</option>
+        <option value="192.168.11.5">nasne-2 (192.168.11.5)</option>
+      </select>
+      <input id="searchInput" type="text" placeholder="曲名・アーティスト・アルバム・形式(FLAC/AAC/MP3)で検索..." oninput="debouncedSearch()" />
+      <button onclick="reindex()">🔄 再読込</button>
+    </div>
+    <div class="filter-bar">
+      <select id="artistSelect" onchange="onArtistChange()">
+        <option value="">👤 すべてのアーティスト</option>
+      </select>
+      <select id="albumSelect" onchange="onAlbumChange()">
+        <option value="">💿 すべてのアルバム</option>
+      </select>
+      <button class="btn-sm" onclick="clearFilters()">✕ 絞り込み解除</button>
+      <button class="btn-sm primary" onclick="playAllVisible()">▶ 表示中を連続再生</button>
+    </div>
+    <div class="meta-line">
+      <span id="indexStatus">読み込み中...</span>
+      <span id="resultCount"></span>
+    </div>
+    <div id="trackList" class="track-list"></div>
+    <div style="display:flex;justify-content:center;gap:8px;margin-top:10px;">
+      <button id="prevPageBtn" class="btn-sm" onclick="changePage(-1)">← 前へ</button>
+      <span id="pageInfo" style="font-size:0.85rem;color:var(--muted);align-self:center;"></span>
+      <button id="nextPageBtn" class="btn-sm" onclick="changePage(1)">次へ →</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentStatus = null;
+let currentOffset = 0;
+const pageSize = 100;
+let lastTotal = 0;
+let currentTracks = [];
+let searchTimer = null;
+
+function fmtSec(s) {
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+}
+
+function esc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function api(path, method='GET', body=null) {
+  const opts = { method, headers: {} };
+  if (body) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+async function pollStatus() {
+  try {
+    const s = await api('/api/status');
+    currentStatus = s;
+
+    const badge = document.getElementById('connBadge');
+    const hint = document.getElementById('connectHint');
+    if (s.connectedClients.length > 0) {
+      badge.textContent = `NAS-D55HD 接続中 (${s.connectedClients.map(c => c.ip).join(', ')})`;
+      badge.classList.add('connected');
+      hint.style.display = 'none';
+    } else {
+      badge.textContent = 'NAS-D55HD 未接続';
+      badge.classList.remove('connected');
+      hint.style.display = 'block';
+    }
+
+    if (s.currentTrack) {
+      document.getElementById('npTitle').textContent = s.currentTrack.title;
+      document.getElementById('npSub').textContent = `${s.currentTrack.artist || 'Unknown Artist'} — ${s.currentTrack.album || ''} [${s.currentTrack.format}] (${s.currentTrack.nasneIp})`;
+      document.getElementById('npTime').textContent = `${fmtSec(s.elapsedSec)} / ${s.currentTrack.duration || '--:--'}`;
+    } else {
+      document.getElementById('npTitle').textContent = '停止中';
+      document.getElementById('npSub').textContent = '下のリストから曲を選んで再生してください';
+      document.getElementById('npTime').textContent = '00:00';
+    }
+
+    const pp = document.getElementById('playPauseBtn');
+    pp.textContent = s.state === 'playing' ? '⏸ 一時停止' : '▶ 再生';
+
+    document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
+    document.getElementById('volVal').textContent = `${s.volume}%`;
+    if (document.activeElement !== document.getElementById('volSlider')) {
+      document.getElementById('volSlider').value = s.volume;
+    }
+
+    const qPreview = s.queue.slice(0, 3).map(t => t.title).join(' → ');
+    document.getElementById('queueInfo').textContent = `キュー: ${s.queueCount} 曲${qPreview ? ' (' + qPreview + ')' : ''}`;
+
+    const idxParts = s.nasnes.map(n => `${n.name}: ${n.indexed}/${n.total || '?'}${n.indexing ? ' (読込中...)' : ''}`);
+    document.getElementById('indexStatus').textContent = idxParts.join(' | ');
+
+    const totalIndexed = s.nasnes.reduce((sum, n) => sum + n.indexed, 0);
+    const anyIndexing = s.nasnes.some(n => n.indexing);
+    const activeEl = document.activeElement;
+    const isSelectingFilter = activeEl === document.getElementById('artistSelect') || activeEl === document.getElementById('albumSelect');
+
+    if (!isSelectingFilter && totalIndexed > 0) {
+      const shouldInitialLoad = lastIndexedTotal === 0;
+      const shouldFinalLoad = !anyIndexing && totalIndexed !== lastIndexedTotal;
+      if (shouldInitialLoad || shouldFinalLoad) {
+        lastIndexedTotal = totalIndexed;
+        loadArtists().then(() => loadAlbums()).then(() => {
+          if (currentTracks.length === 0) loadTracks(0);
+        });
+      }
+    }
+  } catch {}
+}
+
+let lastIndexedTotal = 0;
+
+async function loadArtists() {
+  const nasne = document.getElementById('nasneSelect').value;
+  const sel = document.getElementById('artistSelect');
+  const prev = sel.value;
+  const data = await api(`/api/artists?nasne=${encodeURIComponent(nasne)}`);
+  sel.innerHTML = `<option value="">👤 すべてのアーティスト (${data.artists.length})</option>` +
+    data.artists.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.albumCount}アルバム / ${a.trackCount}曲)</option>`).join('');
+  if (prev && data.artists.some(a => a.name === prev)) sel.value = prev;
+}
+
+async function loadAlbums() {
+  const nasne = document.getElementById('nasneSelect').value;
+  const artist = document.getElementById('artistSelect').value;
+  const sel = document.getElementById('albumSelect');
+  const prev = sel.value;
+  const data = await api(`/api/albums?nasne=${encodeURIComponent(nasne)}&artist=${encodeURIComponent(artist)}`);
+  sel.innerHTML = `<option value="">💿 すべてのアルバム (${data.albums.length})</option>` +
+    data.albums.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount}曲)</option>`).join('');
+  if (prev && data.albums.some(a => a.name === prev)) sel.value = prev;
+}
+
+async function onNasneChange() {
+  document.getElementById('artistSelect').value = '';
+  document.getElementById('albumSelect').value = '';
+  await loadArtists();
+  await loadAlbums();
+  await loadTracks(0);
+}
+
+async function onArtistChange() {
+  document.getElementById('albumSelect').value = '';
+  await loadAlbums();
+  await loadTracks(0);
+}
+
+async function onAlbumChange() {
+  await loadTracks(0);
+}
+
+async function clearFilters() {
+  document.getElementById('artistSelect').value = '';
+  document.getElementById('albumSelect').value = '';
+  document.getElementById('searchInput').value = '';
+  await loadAlbums();
+  await loadTracks(0);
+}
+
+async function playAllVisible() {
+  if (currentTracks.length === 0) return;
+  const first = currentTracks[0];
+  const restIds = currentTracks.slice(1).map(x => x.id);
+  await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
+  pollStatus();
+}
+
+async function loadTracks(offset = 0) {
+  currentOffset = offset;
+  const nasne = document.getElementById('nasneSelect').value;
+  const artist = document.getElementById('artistSelect').value;
+  const album = document.getElementById('albumSelect').value;
+  const q = document.getElementById('searchInput').value;
+  const data = await api(`/api/tracks?nasne=${encodeURIComponent(nasne)}&artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}&q=${encodeURIComponent(q)}&offset=${offset}&limit=${pageSize}`);
+  lastTotal = data.total;
+  currentTracks = data.tracks;
+  document.getElementById('resultCount').textContent = `${data.total.toLocaleString()} 件ヒット`;
+  const curId = currentStatus?.currentTrack?.id;
+  const listEl = document.getElementById('trackList');
+  listEl.innerHTML = data.tracks.map((t, idx) => `
+    <div class="track-row ${t.id === curId ? 'playing' : ''}" onclick="playFromList(${idx})">
+      <div class="tr-main">
+        <div class="tr-name">${esc(t.title)}</div>
+        <div class="tr-sub">${esc(t.artist)} ${t.album ? '— ' + esc(t.album) : ''}</div>
+      </div>
+      <span class="fmt">${esc(t.format)}</span>
+      <span class="dur">${esc(t.duration)}</span>
+      <button class="btn-sm" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">+キュー</button>
+    </div>
+  `).join('') || '<div style="padding:20px;text-align:center;color:var(--muted);">曲が見つかりません</div>';
+
+  const page = Math.floor(offset / pageSize) + 1;
+  const totalPages = Math.max(1, Math.ceil(lastTotal / pageSize));
+  document.getElementById('pageInfo').textContent = `${page} / ${totalPages}`;
+  document.getElementById('prevPageBtn').disabled = offset <= 0;
+  document.getElementById('nextPageBtn').disabled = offset + pageSize >= lastTotal;
+}
+
+function debouncedSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadTracks(0), 200);
+}
+
+function changePage(dir) {
+  const next = currentOffset + dir * pageSize;
+  if (next >= 0 && next < lastTotal) loadTracks(next);
+}
+
+async function playFromList(idx) {
+  const t = currentTracks[idx];
+  if (!t) return;
+  const nextIds = currentTracks.slice(idx + 1, idx + 31).map(x => x.id);
+  await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
+  pollStatus();
+}
+
+async function addQueue(trackId) {
+  await api('/api/queue/add', 'POST', { trackId });
+  pollStatus();
+}
+
+async function clearQueue() {
+  await api('/api/queue/clear', 'POST');
+  pollStatus();
+}
+
+async function ctrl(action) {
+  await api('/api/control', 'POST', { action });
+  pollStatus();
+}
+
+async function togglePlayPause() {
+  if (!currentStatus) return;
+  if (currentStatus.state === 'playing') await ctrl('pause');
+  else if (currentStatus.state === 'paused') await ctrl('resume');
+  else if (currentTracks.length > 0) await playFromList(0);
+}
+
+async function shufflePlay() {
+  const nasne = document.getElementById('nasneSelect').value;
+  await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
+  pollStatus();
+}
+
+let volTimer = null;
+function setVol(v) {
+  document.getElementById('volVal').textContent = `${v}%`;
+  clearTimeout(volTimer);
+  volTimer = setTimeout(() => api('/api/control', 'POST', { action: 'volume', volume: Number(v) }), 60);
+}
+
+async function reindex() {
+  await api('/api/reindex', 'POST');
+  pollStatus();
+}
+
+pollStatus();
+setInterval(pollStatus, 1500);
+</script>
+</body>
+</html>
