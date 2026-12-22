@@ -18,11 +18,26 @@ const NASNES = [
   { ip: '192.168.11.5', name: 'nasne-2 (.5)' },
 ];
 
-const SAMPLE_RATE = 44100;
+function resolveSampleRate() {
+  const raw = parseInt(process.env.SAMPLE_RATE || '44100', 10);
+  if (raw === 44100 || raw === 48000) return raw;
+  console.warn(`[Audio] Unsupported SAMPLE_RATE=${raw}, falling back to 44100`);
+  return 44100;
+}
+
+function resolveDlnaStreamMode() {
+  const raw = String(process.env.DLNA_STREAM_MODE || 'default').trim().toLowerCase();
+  if (raw === 'default' || raw === 'live_flags' || raw === 'chunked') return raw;
+  console.warn(`[Audio] Unsupported DLNA_STREAM_MODE=${raw}, falling back to default`);
+  return 'default';
+}
+
+const SAMPLE_RATE = resolveSampleRate();
+const DLNA_STREAM_MODE = resolveDlnaStreamMode();
 const CHANNELS = 2;
 const BYTES_PER_SAMPLE = 2;
 const FRAME_BYTES = CHANNELS * BYTES_PER_SAMPLE; // 4 bytes per stereo s16be frame
-const BYTE_RATE = SAMPLE_RATE * FRAME_BYTES; // 176400 B/s
+const BYTE_RATE = SAMPLE_RATE * FRAME_BYTES; // 176400 B/s (44.1kHz) or 192000 B/s (48kHz)
 
 function resolveTickMs() {
   const raw = parseInt(process.env.TICK_MS || '20', 10);
@@ -42,11 +57,25 @@ function resolvePrefillMs() {
   return 150;
 }
 
+function formatDurationMs(totalSec) {
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = Math.floor(totalSec % 60);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.000`;
+}
+
 const TICK_MS = resolveTickMs();
-const CHUNK_BYTES = (BYTE_RATE * TICK_MS) / 1000; // 3528 bytes per 20ms
+const CHUNK_BYTES = (BYTE_RATE * TICK_MS) / 1000;
 const PREFILL_MS = resolvePrefillMs();
 const PREFILL_BYTES = Math.floor(((BYTE_RATE * PREFILL_MS) / 1000) / FRAME_BYTES) * FRAME_BYTES;
-const LIVE_CONTENT_LENGTH = 2147480000; // ~2GB (~3h22m continuous LPCM)
+const LIVE_CONTENT_LENGTH = 2147480000; // ~2GB continuous LPCM
+const LIVE_DURATION_STR = formatDurationMs(LIVE_CONTENT_LENGTH / BYTE_RATE);
+const AUDIO_MIME = `audio/L16;rate=${SAMPLE_RATE};channels=${CHANNELS}`;
+const DLNA_CONTENT_FEATURES =
+  DLNA_STREAM_MODE === 'default'
+    ? 'DLNA.ORG_PN=LPCM;DLNA.ORG_OP=01;DLNA.ORG_CI=0'
+    : 'DLNA.ORG_PN=LPCM;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000';
+const DLNA_PROTOCOL_INFO = `http-get:*:${AUDIO_MIME}:${DLNA_CONTENT_FEATURES}`;
 
 function detectLocalIp() {
   const ifaces = os.networkInterfaces();
@@ -270,6 +299,10 @@ const player = {
   pcmChunks: [],
   pcmBufferedBytes: 0,
   pcmPaused: false,
+  playRequestedAt: 0,
+  firstPcmLogged: false,
+  firstWriteLogged: false,
+  pauseRequestedAt: 0,
 };
 
 const MAX_PCM_BUFFER = BYTE_RATE * 2; // 2 seconds max buffer
@@ -320,6 +353,10 @@ function spawnFfmpegForTrack(track, lowLatency) {
 
   proc.stdout.on('data', (chunk) => {
     if (player.ffmpegProc !== proc) return;
+    if (!player.firstPcmLogged && player.playRequestedAt > 0) {
+      player.firstPcmLogged = true;
+      console.log(`[Perf] ffmpeg first PCM: +${Date.now() - player.playRequestedAt}ms (${chunk.length}B, lowLatency=${lowLatency})`);
+    }
     emittedBytes += chunk.length;
     player.pcmChunks.push(chunk);
     player.pcmBufferedBytes += chunk.length;
@@ -357,6 +394,10 @@ function playTrack(track, pushHistory = true) {
   player.state = 'playing';
   player.elapsedBytes = 0;
   player.ffmpegEnded = false;
+  player.playRequestedAt = Date.now();
+  player.firstPcmLogged = false;
+  player.firstWriteLogged = false;
+  player.pauseRequestedAt = 0;
 
   console.log(`[Player] Playing: ${track.title} / ${track.artist} (${track.format}) -> ${track.url}`);
   spawnFfmpegForTrack(track, true);
@@ -439,20 +480,32 @@ function audioTick() {
   const now = Date.now();
   let outChunk = SILENCE_CHUNK;
 
+  let wroteAudio = false;
   if (player.state === 'playing') {
     if (player.pcmBufferedBytes >= CHUNK_BYTES) {
       const { buf } = readPcmBytes(CHUNK_BYTES);
       outChunk = applyVolumeS16BE(buf, player.volume);
       player.elapsedBytes += CHUNK_BYTES;
+      wroteAudio = true;
     } else if (player.ffmpegEnded) {
       if (player.pcmBufferedBytes > 0) {
         const { buf } = readPcmBytes(CHUNK_BYTES);
         outChunk = applyVolumeS16BE(buf, player.volume);
         player.elapsedBytes += CHUNK_BYTES;
+        wroteAudio = true;
       } else {
         playNext();
       }
     }
+  }
+
+  if (wroteAudio && !player.firstWriteLogged && player.playRequestedAt > 0 && liveClients.size > 0) {
+    player.firstWriteLogged = true;
+    console.log(`[Perf] first PCM written to DLNA client: +${Date.now() - player.playRequestedAt}ms`);
+  }
+  if (player.state === 'paused' && player.pauseRequestedAt > 0 && liveClients.size > 0) {
+    console.log(`[Perf] pause -> silence written to DLNA client: +${Date.now() - player.pauseRequestedAt}ms`);
+    player.pauseRequestedAt = 0;
   }
 
   for (const client of liveClients) {
@@ -460,13 +513,16 @@ function audioTick() {
       liveClients.delete(client);
       continue;
     }
-    const remaining = LIVE_CONTENT_LENGTH - client.bytesSent;
-    if (remaining <= 0) {
-      client.res.end();
-      liveClients.delete(client);
-      continue;
+    let toSend = outChunk;
+    if (DLNA_STREAM_MODE !== 'chunked') {
+      const remaining = LIVE_CONTENT_LENGTH - client.bytesSent;
+      if (remaining <= 0) {
+        client.res.end();
+        liveClients.delete(client);
+        continue;
+      }
+      if (remaining < outChunk.length) toSend = outChunk.subarray(0, remaining);
     }
-    const toSend = remaining < outChunk.length ? outChunk.subarray(0, remaining) : outChunk;
     client.res.write(toSend);
     client.bytesSent += toSend.length;
   }
@@ -594,14 +650,17 @@ function buildDidl(objectId, browseFlag) {
 
   if (objectId === 'Live') {
     const url = `http://${LOCAL_IP}:${HTTP_PORT}/stream/live.pcm`;
-    const proto = 'http-get:*:audio/L16;rate=44100;channels=2:DLNA.ORG_PN=LPCM;DLNA.ORG_OP=01;DLNA.ORG_CI=0';
+    const sizeAttrs =
+      DLNA_STREAM_MODE === 'chunked'
+        ? ''
+        : ` size="${LIVE_CONTENT_LENGTH}" duration="${LIVE_DURATION_STR}"`;
     const item =
       `<item id="live-stream" parentID="Live" restricted="1">` +
       `<dc:title>Netjuke Live Stream</dc:title>` +
       `<upnp:artist>PC Web Control</upnp:artist>` +
       `<upnp:album>Netjuke-Bridge</upnp:album>` +
       `<upnp:class>object.item.audioItem.musicTrack</upnp:class>` +
-      `<res protocolInfo="${proto}" size="${LIVE_CONTENT_LENGTH}" duration="3:22:53.000" sampleFrequency="${SAMPLE_RATE}" nrAudioChannels="${CHANNELS}" bitsPerSample="16">${url}</res>` +
+      `<res protocolInfo="${DLNA_PROTOCOL_INFO}"${sizeAttrs} sampleFrequency="${SAMPLE_RATE}" nrAudioChannels="${CHANNELS}" bitsPerSample="16">${url}</res>` +
       `</item>`;
     return { didl: header + item + footer, count: 1, total: 1 };
   }
@@ -664,6 +723,8 @@ const server = http.createServer(async (req, res) => {
       localIp: LOCAL_IP,
       port: HTTP_PORT,
       friendlyName: FRIENDLY_NAME,
+      streamMode: DLNA_STREAM_MODE,
+      sampleRate: SAMPLE_RATE,
       connectedClients: Array.from(liveClients).map((c) => ({ ip: c.ip, bytesSent: c.bytesSent })),
       state: player.state,
       currentTrack: player.currentTrack,
@@ -800,6 +861,7 @@ const server = http.createServer(async (req, res) => {
       const action = body.action;
       if (action === 'pause' && player.state === 'playing') {
         player.state = 'paused';
+        player.pauseRequestedAt = Date.now();
       } else if (action === 'resume' && player.state === 'paused') {
         player.state = 'playing';
       } else if (action === 'stop') {
@@ -952,7 +1014,7 @@ const server = http.createServer(async (req, res) => {
     const soapAction = req.headers.soapaction || '';
     res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
     if (soapAction.includes('GetProtocolInfo')) {
-      return res.end(soapEnvelope('urn:schemas-upnp-org:service:ConnectionManager:1', 'GetProtocolInfo', `<Source>http-get:*:audio/L16;rate=44100;channels=2:DLNA.ORG_PN=LPCM</Source><Sink></Sink>`));
+      return res.end(soapEnvelope('urn:schemas-upnp-org:service:ConnectionManager:1', 'GetProtocolInfo', `<Source>http-get:*:${AUDIO_MIME}:DLNA.ORG_PN=LPCM</Source><Sink></Sink>`));
     }
     return res.end(soapEnvelope('urn:schemas-upnp-org:service:ConnectionManager:1', 'GetCurrentConnectionIDs', `<ConnectionIDs>0</ConnectionIDs>`));
   }
@@ -960,12 +1022,14 @@ const server = http.createServer(async (req, res) => {
   // Live LPCM Stream for NAS-D55HD
   if (pathname === '/stream/live.pcm') {
     const commonHeaders = {
-      'Content-Type': 'audio/L16;rate=44100;channels=2',
-      'Accept-Ranges': 'bytes',
+      'Content-Type': AUDIO_MIME,
+      'Accept-Ranges': DLNA_STREAM_MODE === 'default' ? 'bytes' : 'none',
       'transferMode.dlna.org': 'Streaming',
-      'contentFeatures.dlna.org': 'DLNA.ORG_PN=LPCM;DLNA.ORG_OP=01;DLNA.ORG_CI=0',
-      'Content-Length': LIVE_CONTENT_LENGTH,
+      'contentFeatures.dlna.org': DLNA_CONTENT_FEATURES,
     };
+    if (DLNA_STREAM_MODE !== 'chunked') {
+      commonHeaders['Content-Length'] = LIVE_CONTENT_LENGTH;
+    }
     if (req.method === 'HEAD') {
       res.writeHead(200, commonHeaders);
       return res.end();
@@ -1004,7 +1068,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(HTTP_PORT, '0.0.0.0', () => {
   console.log(`Netjuke-Bridge running at http://${LOCAL_IP}:${HTTP_PORT}/`);
   console.log(`Web UI: http://localhost:${HTTP_PORT}/`);
-  console.log(`[Audio] TICK_MS=${TICK_MS}, CHUNK_BYTES=${CHUNK_BYTES}, PREFILL_MS=${PREFILL_MS} (${PREFILL_BYTES}B)`);
+  console.log(`[Audio] MODE=${DLNA_STREAM_MODE}, SAMPLE_RATE=${SAMPLE_RATE}, TICK_MS=${TICK_MS}, CHUNK_BYTES=${CHUNK_BYTES}, PREFILL_MS=${PREFILL_MS} (${PREFILL_BYTES}B)`);
   indexAllNasnes();
 });
 
