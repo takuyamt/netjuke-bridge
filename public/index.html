@@ -131,7 +131,10 @@
 
   <div id="autoBanner" class="auto-banner">
     <span id="autoBannerText"></span>
-    <button id="autoCancelBtn" class="btn-sm" onclick="cancelAutomation()">✕ キャンセル</button>
+    <div style="display:flex;gap:6px;">
+      <button id="autoCancelBtn" class="btn-sm" onclick="cancelAutomation()">✕ キャンセル</button>
+      <button id="autoDismissBtn" class="btn-sm" onclick="dismissAutoBanner()">閉じる</button>
+    </div>
   </div>
 
   <div id="connectHint" class="hint">
@@ -525,11 +528,34 @@ function initAutoBootPref() {
   if (cb) cb.checked = localStorage.getItem('netjuke_auto_boot') === '1';
 }
 
+let dismissedAutoKey = null;
+
+function dismissAutoBanner() {
+  if (currentStatus && currentStatus.automation) {
+    const a = currentStatus.automation;
+    dismissedAutoKey = `${a.state}:${a.finishedAt || ''}`;
+  }
+  document.getElementById('autoBanner').style.display = 'none';
+}
+
 function updateAutoBanner(auto) {
   const banner = document.getElementById('autoBanner');
   const text = document.getElementById('autoBannerText');
   const cancelBtn = document.getElementById('autoCancelBtn');
+  const dismissBtn = document.getElementById('autoDismissBtn');
+  const powerBtn = document.getElementById('autoPowerBtn');
+  const dlnaBtn = document.getElementById('autoDlnaBtn');
+
+  const isRunning = Boolean(auto && auto.state === 'running');
+  if (powerBtn) powerBtn.disabled = isRunning;
+  if (dlnaBtn) dlnaBtn.disabled = isRunning;
+
   if (!auto || auto.state === 'idle') {
+    banner.style.display = 'none';
+    return;
+  }
+  const key = `${auto.state}:${auto.finishedAt || ''}`;
+  if (!isRunning && dismissedAutoKey === key) {
     banner.style.display = 'none';
     return;
   }
@@ -538,7 +564,8 @@ function updateAutoBanner(auto) {
   if (auto.state === 'failed') banner.classList.add('error');
   if (auto.state === 'succeeded') banner.classList.add('success');
   text.textContent = auto.message || auto.state;
-  cancelBtn.style.display = auto.state === 'running' ? 'inline-block' : 'none';
+  cancelBtn.style.display = isRunning ? 'inline-block' : 'none';
+  dismissBtn.style.display = isRunning ? 'none' : 'inline-block';
 }
 
 async function startAutomation(skipPowerOn) {
@@ -572,15 +599,18 @@ function renderRemoConfig(cfg) {
   document.getElementById('bootWaitSec').value = Math.round(((cfg.netjuke && cfg.netjuke.bootWaitMs) || 15000) / 1000);
   document.getElementById('keyIntervalMs').value = (cfg.netjuke && cfg.netjuke.keyIntervalMs) || 700;
 
+  const isCloud = cfg.mode === 'cloud';
   const learned = new Set(cfg.learnedKeys || []);
+  const cloudIds = (cfg.cloud && cfg.cloud.signalIds) || {};
   const grid = document.getElementById('remoKeyGrid');
   grid.innerHTML = REMO_KEY_LABELS.map(item => {
-    const isOk = learned.has(item.key);
+    const isOk = isCloud ? Boolean(cloudIds[item.key]) : learned.has(item.key);
+    const statusLabel = isOk ? (isCloud ? 'ID設定済' : '学習済') : (item.required ? '未設定(必須)' : '未設定');
     return `
       <div class="key-row">
         <span class="key-name">${esc(item.label)}</span>
-        <span class="key-badge ${isOk ? 'ok' : ''}">${isOk ? '学習済' : (item.required ? '未学習(必須)' : '未学習')}</span>
-        <button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>
+        <span class="key-badge ${isOk ? 'ok' : ''}">${statusLabel}</span>
+        ${isCloud ? '' : `<button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
         <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
       </div>
     `;
@@ -590,13 +620,15 @@ function renderRemoConfig(cfg) {
 async function saveRemoConfig() {
   const msg = document.getElementById('remoModalMsg');
   msg.textContent = '保存中...';
+  const bootWaitSec = Math.max(1, Math.min(120, Number(document.getElementById('bootWaitSec').value) || 15));
+  const keyIntervalMs = Math.max(100, Math.min(5000, Number(document.getElementById('keyIntervalMs').value) || 700));
   const payload = {
     mode: document.getElementById('remoMode').value,
     local: { ip: document.getElementById('remoLocalIp').value.trim() },
     netjuke: {
       ip: document.getElementById('netjukeIp').value.trim(),
-      bootWaitMs: Number(document.getElementById('bootWaitSec').value) * 1000,
-      keyIntervalMs: Number(document.getElementById('keyIntervalMs').value),
+      bootWaitMs: bootWaitSec * 1000,
+      keyIntervalMs,
     },
   };
   const res = await api('/api/remo/config', 'POST', payload);
