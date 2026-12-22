@@ -821,7 +821,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const updated = remoClient.updateConfig(body);
-      return sendJson(res, 200, { ok: true, config: updated });
+      return sendJson(res, 200, { ok: true, config: { ...updated, lastStreamClientIp } });
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
     }
@@ -870,8 +870,8 @@ const server = http.createServer(async (req, res) => {
     req.on('end', () => {
       const soapAction = req.headers.soapaction || '';
       if (soapAction.includes('Browse')) {
-        const objM = body.match(/<ObjectID[^>]*>(.*?)<\/ObjectID>/i);
-        const flagM = body.match(/<BrowseFlag[^>]*>(.*?)<\/BrowseFlag>/i);
+        const objM = body.match(/<ObjectID[^>]*>([\s\S]*?)<\/ObjectID>/i);
+        const flagM = body.match(/<BrowseFlag[^>]*>([\s\S]*?)<\/BrowseFlag>/i);
         const objectId = objM ? objM[1].trim() : '0';
         const browseFlag = flagM ? flagM[1].trim() : 'BrowseDirectChildren';
         const reqIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');

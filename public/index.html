@@ -222,7 +222,7 @@
     </h2>
     <div class="form-row">
       <label for="remoMode">連携方式</label>
-      <select id="remoMode">
+      <select id="remoMode" onchange="onRemoModeChange()">
         <option value="local">Local API（Nature Remo 2 推奨）</option>
         <option value="cloud">Cloud API（環境変数 NATURE_REMO_TOKEN）</option>
       </select>
@@ -526,6 +526,7 @@ const REMO_KEY_LABELS = [
 
 let suggestedNetjukeIp = '';
 let lastOpenDlnaMenu = [{ key: 'home_network', delayMs: 2500 }];
+let lastRemoConfig = null;
 
 function getAutoBootAction() {
   const sel = document.getElementById('autoBootMode');
@@ -617,7 +618,39 @@ function closeRemoModal() {
   document.getElementById('remoModal').classList.remove('open');
 }
 
+function renderRemoKeyGrid(cfg, modeOverride) {
+  const mode = modeOverride || (cfg && cfg.mode) || 'local';
+  const isCloud = mode === 'cloud';
+  const guide = document.getElementById('remoModeGuide');
+  if (guide) {
+    guide.innerHTML = isCloud
+      ? '<b>Cloud API モード</b>: 各キーの <code>cloud.signalIds</code> は <code>remo-config.json</code> に設定し、トークンは環境変数 <code>NATURE_REMO_TOKEN</code> で指定してください。'
+      : '<b>リモコン信号の学習（Local API）</b>: NAS-D55HD のリモコンを Nature Remo 2 に向けて押した直後に「信号を取込」をクリックしてください。';
+  }
+  const learned = new Set((cfg && cfg.learnedKeys) || []);
+  const cloudIds = (cfg && cfg.cloud && cfg.cloud.signalIds) || {};
+  const grid = document.getElementById('remoKeyGrid');
+  grid.innerHTML = REMO_KEY_LABELS.map(item => {
+    const isOk = isCloud ? Boolean(cloudIds[item.key]) : learned.has(item.key);
+    const statusLabel = isOk ? (isCloud ? 'ID設定済' : '学習済') : (item.required ? '未設定(必須)' : '未設定');
+    return `
+      <div class="key-row">
+        <span class="key-name">${esc(item.label)}</span>
+        <span class="key-badge ${isOk ? 'ok' : ''}">${statusLabel}</span>
+        ${isCloud ? '' : `<button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
+        <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
+      </div>
+    `;
+  }).join('');
+}
+
+function onRemoModeChange() {
+  const mode = document.getElementById('remoMode').value;
+  renderRemoKeyGrid(lastRemoConfig, mode);
+}
+
 function renderRemoConfig(cfg) {
+  lastRemoConfig = cfg;
   document.getElementById('remoMode').value = cfg.mode || 'local';
   document.getElementById('remoLocalIp').value = (cfg.local && cfg.local.ip) || '';
   document.getElementById('netjukeIp').value = (cfg.netjuke && cfg.netjuke.ip) || '';
@@ -638,28 +671,7 @@ function renderRemoConfig(cfg) {
     }
   }
 
-  const isCloud = cfg.mode === 'cloud';
-  const guide = document.getElementById('remoModeGuide');
-  if (guide) {
-    guide.innerHTML = isCloud
-      ? '<b>Cloud API モード</b>: 各キーの <code>cloud.signalIds</code> は <code>remo-config.json</code> に設定し、トークンは環境変数 <code>NATURE_REMO_TOKEN</code> で指定してください。'
-      : '<b>リモコン信号の学習（Local API）</b>: NAS-D55HD のリモコンを Nature Remo 2 に向けて押した直後に「信号を取込」をクリックしてください。';
-  }
-  const learned = new Set(cfg.learnedKeys || []);
-  const cloudIds = (cfg.cloud && cfg.cloud.signalIds) || {};
-  const grid = document.getElementById('remoKeyGrid');
-  grid.innerHTML = REMO_KEY_LABELS.map(item => {
-    const isOk = isCloud ? Boolean(cloudIds[item.key]) : learned.has(item.key);
-    const statusLabel = isOk ? (isCloud ? 'ID設定済' : '学習済') : (item.required ? '未設定(必須)' : '未設定');
-    return `
-      <div class="key-row">
-        <span class="key-name">${esc(item.label)}</span>
-        <span class="key-badge ${isOk ? 'ok' : ''}">${statusLabel}</span>
-        ${isCloud ? '' : `<button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
-        <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
-      </div>
-    `;
-  }).join('');
+  renderRemoKeyGrid(cfg, cfg.mode);
 }
 
 async function saveRemoConfig() {
@@ -689,13 +701,16 @@ async function saveRemoConfig() {
   }
 }
 
-async function learnRemoKey(key) {
+async function learnRemoKey(key, force = false) {
   const msg = document.getElementById('remoModalMsg');
   msg.textContent = `「${key}」の信号を取り込んでいます...`;
-  const res = await api('/api/remo/learn', 'POST', { key });
+  const res = await api('/api/remo/learn', 'POST', { key, force });
   if (res.ok) {
     renderRemoConfig(res.config);
-    msg.textContent = `「${key}」を学習しました（${res.learned.length}パルス）。`;
+    const suffix = res.learned.warning ? `（${res.learned.warning}）` : '';
+    msg.textContent = `「${key}」を学習しました（${res.learned.length}パルス）${suffix}`;
+  } else if (res.duplicateOf) {
+    msg.innerHTML = `${esc(res.error)} <button class="btn-sm" style="margin-left:6px;" onclick="learnRemoKey('${esc(key)}', true)">このまま強制上書き</button>`;
   } else {
     msg.textContent = `取込失敗: ${res.error}`;
   }
