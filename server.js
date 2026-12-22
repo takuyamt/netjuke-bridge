@@ -201,6 +201,7 @@ async function indexAllNasnes() {
 
 // ---- Audio Streaming Engine (ffmpeg -> paced LPCM -> DLNA clients) ----
 const liveClients = new Set();
+let lastStreamClientIp = '';
 const dlnaEvents = new EventEmitter();
 const remoClient = new RemoClient(path.join(__dirname, 'remo-config.json'));
 
@@ -630,6 +631,7 @@ const server = http.createServer(async (req, res) => {
       automation: automation.getStatus(),
       remoReady: remoClient.isReady(false),
       remoConfigured: remoClient.isConfigured(),
+      lastStreamClientIp,
       nasnes: NASNES.map((n) => ({
         ip: n.ip,
         name: n.name,
@@ -812,7 +814,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/remo/config' && req.method === 'GET') {
-    return sendJson(res, 200, remoClient.getPublicConfig());
+    return sendJson(res, 200, { ...remoClient.getPublicConfig(), lastStreamClientIp });
   }
 
   if (pathname === '/api/remo/config' && req.method === 'POST') {
@@ -828,10 +830,10 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/remo/learn' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
-      const learned = await remoClient.learnKey(body && body.key);
-      return sendJson(res, 200, { ok: true, learned, config: remoClient.getPublicConfig() });
+      const learned = await remoClient.learnKey(body && body.key, { force: Boolean(body && body.force) });
+      return sendJson(res, 200, { ok: true, learned, config: { ...remoClient.getPublicConfig(), lastStreamClientIp } });
     } catch (e) {
-      return sendJson(res, 400, { ok: false, error: e.message });
+      return sendJson(res, 400, { ok: false, error: e.message, duplicateOf: e.duplicateOf || null });
     }
   }
 
@@ -848,6 +850,7 @@ const server = http.createServer(async (req, res) => {
   // DLNA Endpoints
   if (pathname === '/description.xml') {
     const reqIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    console.log(`[DLNA] GET /description.xml from ${reqIp}`);
     dlnaEvents.emit('dlna:description', { ip: reqIp });
     res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
     return res.end(DEVICE_DESC_XML);
@@ -869,9 +872,10 @@ const server = http.createServer(async (req, res) => {
       if (soapAction.includes('Browse')) {
         const objM = body.match(/<ObjectID[^>]*>(.*?)<\/ObjectID>/i);
         const flagM = body.match(/<BrowseFlag[^>]*>(.*?)<\/BrowseFlag>/i);
-        const objectId = objM ? objM[1] : '0';
-        const browseFlag = flagM ? flagM[1] : 'BrowseDirectChildren';
+        const objectId = objM ? objM[1].trim() : '0';
+        const browseFlag = flagM ? flagM[1].trim() : 'BrowseDirectChildren';
         const reqIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+        console.log(`[DLNA] Browse from ${reqIp}: ObjectID=${objectId}, BrowseFlag=${browseFlag}`);
         dlnaEvents.emit('dlna:browse', { ip: reqIp, objectId, browseFlag });
         const { didl, count, total } = buildDidl(objectId, browseFlag);
         const resp = soapEnvelope(
@@ -932,6 +936,7 @@ const server = http.createServer(async (req, res) => {
 
     const client = { ip: clientIp, res, bytesSent: prefill.length };
     liveClients.add(client);
+    if (clientIp) lastStreamClientIp = clientIp;
     dlnaEvents.emit('dlna:stream_connected', { ip: clientIp });
 
     req.on('close', () => {

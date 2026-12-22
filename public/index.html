@@ -143,8 +143,12 @@
       <button id="autoPowerBtn" class="btn-sm primary" onclick="startAutomation(false)">⚡ 電源ONして接続</button>
       <button id="autoDlnaBtn" class="btn-sm" onclick="startAutomation(true)">📡 電源ON済・DLNA接続のみ</button>
       <label class="toggle-label">
-        <input id="autoBootOnPlay" type="checkbox" onchange="saveAutoBootPref()" />
-        未接続時に選曲で自動起動
+        未接続時の選曲:
+        <select id="autoBootMode" onchange="saveAutoBootPref()" style="padding:4px 8px;font-size:0.8rem;">
+          <option value="off">自動起動しない</option>
+          <option value="dlna_only">DLNA接続のみ（電源ON済向け）</option>
+          <option value="power_and_dlna">電源ON＋DLNA接続（トグル電源注意）</option>
+        </select>
       </label>
     </div>
   </div>
@@ -228,12 +232,17 @@
       <input id="remoLocalIp" type="text" placeholder="例: 192.168.11.20" />
     </div>
     <div class="form-row">
-      <label for="netjukeIp">NAS-D55HD IP（任意）</label>
-      <input id="netjukeIp" type="text" placeholder="空欄なら全クライアント検知" />
+      <label for="netjukeIp">NAS-D55HD IP（推奨）</label>
+      <input id="netjukeIp" type="text" placeholder="設定すると起動検知が高速化" />
+      <button id="suggestIpBtn" class="btn-sm" style="display:none;" onclick="applySuggestedIp()"></button>
     </div>
     <div class="form-row">
       <label for="bootWaitSec">起動待ち最大（秒）</label>
       <input id="bootWaitSec" type="number" min="3" max="60" value="15" />
+    </div>
+    <div class="form-row">
+      <label for="homeWaitMs">ホーム画面表示待ち（ms）</label>
+      <input id="homeWaitMs" type="number" min="500" max="10000" step="250" value="2500" />
     </div>
     <div class="form-row">
       <label for="keyIntervalMs">キー送信間隔（ms）</label>
@@ -243,7 +252,7 @@
       <button class="btn-sm primary" onclick="saveRemoConfig()">設定を保存</button>
     </div>
 
-    <div style="font-size:0.82rem;color:var(--muted);margin-bottom:6px;">
+    <div id="remoModeGuide" style="font-size:0.82rem;color:var(--muted);margin-bottom:6px;">
       <b>リモコン信号の学習（Local API）</b>: NAS-D55HD のリモコンを Nature Remo 2 に向けて押した直後に「信号を取込」をクリックしてください。
     </div>
     <div id="remoKeyGrid" class="key-grid"></div>
@@ -394,8 +403,9 @@ async function playAllVisible() {
   if (currentTracks.length === 0) return;
   const first = currentTracks[0];
   const restIds = currentTracks.slice(1).map(x => x.id);
-  if (shouldAutoBoot()) {
-    await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds });
+  const bootMode = getAutoBootAction();
+  if (bootMode) {
+    await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds, skipPowerOn: bootMode === 'dlna_only' });
     pollStatus();
     return;
   }
@@ -448,8 +458,9 @@ async function playFromList(idx) {
   const t = currentTracks[idx];
   if (!t) return;
   const nextIds = currentTracks.slice(idx + 1, idx + 31).map(x => x.id);
-  if (shouldAutoBoot()) {
-    await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds });
+  const bootMode = getAutoBootAction();
+  if (bootMode) {
+    await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds, skipPowerOn: bootMode === 'dlna_only' });
     pollStatus();
     return;
   }
@@ -481,8 +492,9 @@ async function togglePlayPause() {
 
 async function shufflePlay() {
   const nasne = document.getElementById('nasneSelect').value;
-  if (shouldAutoBoot()) {
-    await api('/api/automation/start', 'POST', { shuffle: true, nasne });
+  const bootMode = getAutoBootAction();
+  if (bootMode) {
+    await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
     pollStatus();
     return;
   }
@@ -512,20 +524,33 @@ const REMO_KEY_LABELS = [
   { key: 'up', label: '上キー (up・任意)', required: false },
 ];
 
-function shouldAutoBoot() {
-  const cb = document.getElementById('autoBootOnPlay');
+let suggestedNetjukeIp = '';
+let lastOpenDlnaMenu = [{ key: 'home_network', delayMs: 2500 }];
+
+function getAutoBootAction() {
+  const sel = document.getElementById('autoBootMode');
   const connected = currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0;
-  return Boolean(cb && cb.checked && !connected);
+  if (!sel || connected || sel.value === 'off') return null;
+  return sel.value; // 'dlna_only' | 'power_and_dlna'
 }
 
 function saveAutoBootPref() {
-  const cb = document.getElementById('autoBootOnPlay');
-  localStorage.setItem('netjuke_auto_boot', cb.checked ? '1' : '0');
+  const sel = document.getElementById('autoBootMode');
+  localStorage.setItem('netjuke_auto_boot_mode', sel.value);
 }
 
 function initAutoBootPref() {
-  const cb = document.getElementById('autoBootOnPlay');
-  if (cb) cb.checked = localStorage.getItem('netjuke_auto_boot') === '1';
+  const sel = document.getElementById('autoBootMode');
+  const saved = localStorage.getItem('netjuke_auto_boot_mode');
+  if (sel && (saved === 'off' || saved === 'dlna_only' || saved === 'power_and_dlna')) {
+    sel.value = saved;
+  }
+}
+
+function applySuggestedIp() {
+  if (suggestedNetjukeIp) {
+    document.getElementById('netjukeIp').value = suggestedNetjukeIp;
+  }
 }
 
 let dismissedAutoKey = null;
@@ -598,8 +623,28 @@ function renderRemoConfig(cfg) {
   document.getElementById('netjukeIp').value = (cfg.netjuke && cfg.netjuke.ip) || '';
   document.getElementById('bootWaitSec').value = Math.round(((cfg.netjuke && cfg.netjuke.bootWaitMs) || 15000) / 1000);
   document.getElementById('keyIntervalMs').value = (cfg.netjuke && cfg.netjuke.keyIntervalMs) || 700;
+  const openSeq = cfg.sequences && Array.isArray(cfg.sequences.openDlnaMenu) && cfg.sequences.openDlnaMenu.length > 0 ? cfg.sequences.openDlnaMenu : [{ key: 'home_network', delayMs: 2500 }];
+  lastOpenDlnaMenu = openSeq;
+  document.getElementById('homeWaitMs').value = openSeq[openSeq.length - 1].delayMs || 2500;
+
+  suggestedNetjukeIp = cfg.lastStreamClientIp || (currentStatus && currentStatus.lastStreamClientIp) || '';
+  const sugBtn = document.getElementById('suggestIpBtn');
+  if (sugBtn) {
+    if (suggestedNetjukeIp && suggestedNetjukeIp !== ((cfg.netjuke && cfg.netjuke.ip) || '')) {
+      sugBtn.style.display = 'inline-block';
+      sugBtn.textContent = `接続実績IPをセット (${suggestedNetjukeIp})`;
+    } else {
+      sugBtn.style.display = 'none';
+    }
+  }
 
   const isCloud = cfg.mode === 'cloud';
+  const guide = document.getElementById('remoModeGuide');
+  if (guide) {
+    guide.innerHTML = isCloud
+      ? '<b>Cloud API モード</b>: 各キーの <code>cloud.signalIds</code> は <code>remo-config.json</code> に設定し、トークンは環境変数 <code>NATURE_REMO_TOKEN</code> で指定してください。'
+      : '<b>リモコン信号の学習（Local API）</b>: NAS-D55HD のリモコンを Nature Remo 2 に向けて押した直後に「信号を取込」をクリックしてください。';
+  }
   const learned = new Set(cfg.learnedKeys || []);
   const cloudIds = (cfg.cloud && cfg.cloud.signalIds) || {};
   const grid = document.getElementById('remoKeyGrid');
@@ -622,6 +667,7 @@ async function saveRemoConfig() {
   msg.textContent = '保存中...';
   const bootWaitSec = Math.max(1, Math.min(120, Number(document.getElementById('bootWaitSec').value) || 15));
   const keyIntervalMs = Math.max(100, Math.min(5000, Number(document.getElementById('keyIntervalMs').value) || 700));
+  const homeWaitMs = Math.max(500, Math.min(15000, Number(document.getElementById('homeWaitMs').value) || 2500));
   const payload = {
     mode: document.getElementById('remoMode').value,
     local: { ip: document.getElementById('remoLocalIp').value.trim() },
@@ -629,6 +675,9 @@ async function saveRemoConfig() {
       ip: document.getElementById('netjukeIp').value.trim(),
       bootWaitMs: bootWaitSec * 1000,
       keyIntervalMs,
+    },
+    sequences: {
+      openDlnaMenu: lastOpenDlnaMenu.map((s, idx) => idx === lastOpenDlnaMenu.length - 1 ? { ...s, delayMs: homeWaitMs } : s),
     },
   };
   const res = await api('/api/remo/config', 'POST', payload);
