@@ -21,9 +21,31 @@ const NASNES = [
 const SAMPLE_RATE = 44100;
 const CHANNELS = 2;
 const BYTES_PER_SAMPLE = 2;
-const BYTE_RATE = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE; // 176400 B/s
-const TICK_MS = 50;
-const CHUNK_BYTES = (BYTE_RATE * TICK_MS) / 1000; // 8820 bytes per 50ms
+const FRAME_BYTES = CHANNELS * BYTES_PER_SAMPLE; // 4 bytes per stereo s16be frame
+const BYTE_RATE = SAMPLE_RATE * FRAME_BYTES; // 176400 B/s
+
+function resolveTickMs() {
+  const raw = parseInt(process.env.TICK_MS || '20', 10);
+  if (Number.isInteger(raw) && raw >= 10 && raw <= 200) {
+    const bytes = (BYTE_RATE * raw) / 1000;
+    if (Number.isInteger(bytes) && bytes % FRAME_BYTES === 0) {
+      return raw;
+    }
+    console.warn(`[Audio] Invalid TICK_MS=${raw} (chunk ${bytes}B not 4B-aligned), falling back to 20ms`);
+  }
+  return 20;
+}
+
+function resolvePrefillMs() {
+  const raw = parseInt(process.env.PREFILL_MS || '150', 10);
+  if (Number.isInteger(raw) && raw >= 0 && raw <= 1000) return raw;
+  return 150;
+}
+
+const TICK_MS = resolveTickMs();
+const CHUNK_BYTES = (BYTE_RATE * TICK_MS) / 1000; // 3528 bytes per 20ms
+const PREFILL_MS = resolvePrefillMs();
+const PREFILL_BYTES = Math.floor(((BYTE_RATE * PREFILL_MS) / 1000) / FRAME_BYTES) * FRAME_BYTES;
 const LIVE_CONTENT_LENGTH = 2147480000; // ~2GB (~3h22m continuous LPCM)
 
 function detectLocalIp() {
@@ -266,38 +288,39 @@ function stopFfmpeg() {
   player.ffmpegEnded = false;
 }
 
-function playTrack(track, pushHistory = true) {
-  if (!track || !track.url) return;
-  if (pushHistory && player.currentTrack) {
-    player.history.push(player.currentTrack);
-    if (player.history.length > 50) player.history.shift();
-  }
-  stopFfmpeg();
-  player.currentTrack = track;
-  player.state = 'playing';
-  player.elapsedBytes = 0;
-  player.ffmpegEnded = false;
+function buildFfmpegArgs(url, lowLatency) {
+  const prefix = lowLatency
+    ? [
+        '-loglevel', 'error',
+        '-probesize', '262144',
+        '-analyzeduration', '500000',
+        '-fflags', '+nobuffer',
+        '-flags', 'low_delay',
+        '-threads', '1',
+      ]
+    : ['-loglevel', 'error'];
+  return [
+    ...prefix,
+    '-i', url,
+    '-vn',
+    '-f', 's16be',
+    '-ar', String(SAMPLE_RATE),
+    '-ac', String(CHANNELS),
+    'pipe:1',
+  ];
+}
 
-  console.log(`[Player] Playing: ${track.title} / ${track.artist} (${track.format}) -> ${track.url}`);
-
-  const proc = spawn(
-    ffmpegPath,
-    [
-      '-loglevel', 'error',
-      '-i', track.url,
-      '-vn',
-      '-f', 's16be',
-      '-ar', String(SAMPLE_RATE),
-      '-ac', String(CHANNELS),
-      'pipe:1',
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
-  );
+function spawnFfmpegForTrack(track, lowLatency) {
+  const proc = spawn(ffmpegPath, buildFfmpegArgs(track.url, lowLatency), {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 
   player.ffmpegProc = proc;
+  let emittedBytes = 0;
 
   proc.stdout.on('data', (chunk) => {
     if (player.ffmpegProc !== proc) return;
+    emittedBytes += chunk.length;
     player.pcmChunks.push(chunk);
     player.pcmBufferedBytes += chunk.length;
     if (player.pcmBufferedBytes >= MAX_PCM_BUFFER && !player.pcmPaused) {
@@ -311,11 +334,32 @@ function playTrack(track, pushHistory = true) {
     if (msg) console.error(`[ffmpeg] ${msg}`);
   });
 
-  proc.on('close', () => {
+  proc.on('close', (code) => {
     if (player.ffmpegProc !== proc) return;
+    if (lowLatency && emittedBytes === 0 && player.currentTrack === track && player.state !== 'stopped') {
+      console.warn(`[ffmpeg] Low-latency probe returned 0 bytes (exit ${code}), retrying with default options...`);
+      spawnFfmpegForTrack(track, false);
+      return;
+    }
     player.ffmpegEnded = true;
     player.ffmpegProc = null;
   });
+}
+
+function playTrack(track, pushHistory = true) {
+  if (!track || !track.url) return;
+  if (pushHistory && player.currentTrack) {
+    player.history.push(player.currentTrack);
+    if (player.history.length > 50) player.history.shift();
+  }
+  stopFfmpeg();
+  player.currentTrack = track;
+  player.state = 'playing';
+  player.elapsedBytes = 0;
+  player.ffmpegEnded = false;
+
+  console.log(`[Player] Playing: ${track.title} / ${track.artist} (${track.format}) -> ${track.url}`);
+  spawnFfmpegForTrack(track, true);
 }
 
 function playNext() {
@@ -928,13 +972,20 @@ const server = http.createServer(async (req, res) => {
     }
     const clientIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
     console.log(`[DLNA Stream] Client connected: ${clientIp}`);
+    if (req.socket && typeof req.socket.setNoDelay === 'function') {
+      req.socket.setNoDelay(true);
+    }
     res.writeHead(200, commonHeaders);
 
-    // Pre-fill 0.3s of silence so NAS-D55HD starts playback immediately
-    const prefill = Buffer.alloc(CHUNK_BYTES * 6, 0);
-    res.write(prefill);
+    // Pre-fill silence so NAS-D55HD starts playback immediately
+    let prefillLen = 0;
+    if (PREFILL_BYTES > 0) {
+      const prefill = Buffer.alloc(PREFILL_BYTES, 0);
+      res.write(prefill);
+      prefillLen = prefill.length;
+    }
 
-    const client = { ip: clientIp, res, bytesSent: prefill.length };
+    const client = { ip: clientIp, res, bytesSent: prefillLen };
     liveClients.add(client);
     if (clientIp) lastStreamClientIp = clientIp;
     dlnaEvents.emit('dlna:stream_connected', { ip: clientIp });
@@ -953,6 +1004,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(HTTP_PORT, '0.0.0.0', () => {
   console.log(`Netjuke-Bridge running at http://${LOCAL_IP}:${HTTP_PORT}/`);
   console.log(`Web UI: http://localhost:${HTTP_PORT}/`);
+  console.log(`[Audio] TICK_MS=${TICK_MS}, CHUNK_BYTES=${CHUNK_BYTES}, PREFILL_MS=${PREFILL_MS} (${PREFILL_BYTES}B)`);
   indexAllNasnes();
 });
 

@@ -288,9 +288,33 @@ async function api(path, method='GET', body=null) {
   return r.json();
 }
 
+let statusSeq = 0;
+
+function renderNowPlaying(state, track, elapsedSec = 0) {
+  if (track) {
+    document.getElementById('npTitle').textContent = track.title;
+    document.getElementById('npSub').textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
+    document.getElementById('npTime').textContent = `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
+  } else {
+    document.getElementById('npTitle').textContent = '停止中';
+    document.getElementById('npSub').textContent = '下のリストから曲を選んで再生してください';
+    document.getElementById('npTime').textContent = '00:00';
+  }
+  const pp = document.getElementById('playPauseBtn');
+  pp.textContent = state === 'playing' ? '⏸ 一時停止' : '▶ 再生';
+
+  const curId = track ? track.id : null;
+  document.querySelectorAll('#trackList .track-row').forEach((row, idx) => {
+    const t = currentTracks[idx];
+    row.classList.toggle('playing', Boolean(t && curId && t.id === curId));
+  });
+}
+
 async function pollStatus() {
+  const mySeq = ++statusSeq;
   try {
     const s = await api('/api/status');
+    if (mySeq !== statusSeq) return;
     currentStatus = s;
 
     const badge = document.getElementById('connBadge');
@@ -306,19 +330,7 @@ async function pollStatus() {
     }
 
     updateAutoBanner(s.automation);
-
-    if (s.currentTrack) {
-      document.getElementById('npTitle').textContent = s.currentTrack.title;
-      document.getElementById('npSub').textContent = `${s.currentTrack.artist || 'Unknown Artist'} — ${s.currentTrack.album || ''} [${s.currentTrack.format}] (${s.currentTrack.nasneIp})`;
-      document.getElementById('npTime').textContent = `${fmtSec(s.elapsedSec)} / ${s.currentTrack.duration || '--:--'}`;
-    } else {
-      document.getElementById('npTitle').textContent = '停止中';
-      document.getElementById('npSub').textContent = '下のリストから曲を選んで再生してください';
-      document.getElementById('npTime').textContent = '00:00';
-    }
-
-    const pp = document.getElementById('playPauseBtn');
-    pp.textContent = s.state === 'playing' ? '⏸ 一時停止' : '▶ 再生';
+    renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
 
     document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
     document.getElementById('volVal').textContent = `${s.volume}%`;
@@ -405,12 +417,26 @@ async function playAllVisible() {
   const restIds = currentTracks.slice(1).map(x => x.id);
   const bootMode = getAutoBootAction();
   if (bootMode) {
-    await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    statusSeq += 1;
+    try {
+      await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
-  await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
-  pollStatus();
+  statusSeq += 1;
+  if (currentStatus) {
+    currentStatus.state = 'playing';
+    currentStatus.currentTrack = first;
+    currentStatus.elapsedSec = 0;
+  }
+  renderNowPlaying('playing', first, 0);
+  try {
+    await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function loadTracks(offset = 0) {
@@ -460,12 +486,26 @@ async function playFromList(idx) {
   const nextIds = currentTracks.slice(idx + 1, idx + 31).map(x => x.id);
   const bootMode = getAutoBootAction();
   if (bootMode) {
-    await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    statusSeq += 1;
+    try {
+      await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
-  await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
-  pollStatus();
+  statusSeq += 1;
+  if (currentStatus) {
+    currentStatus.state = 'playing';
+    currentStatus.currentTrack = t;
+    currentStatus.elapsedSec = 0;
+  }
+  renderNowPlaying('playing', t, 0);
+  try {
+    await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function addQueue(trackId) {
@@ -479,8 +519,29 @@ async function clearQueue() {
 }
 
 async function ctrl(action) {
-  await api('/api/control', 'POST', { action });
-  pollStatus();
+  statusSeq += 1;
+  if (currentStatus) {
+    if (action === 'pause' && currentStatus.state === 'playing') {
+      currentStatus.state = 'paused';
+      renderNowPlaying('paused', currentStatus.currentTrack, currentStatus.elapsedSec || 0);
+    } else if (action === 'resume' && currentStatus.state === 'paused') {
+      currentStatus.state = 'playing';
+      renderNowPlaying('playing', currentStatus.currentTrack, currentStatus.elapsedSec || 0);
+    } else if (action === 'stop') {
+      currentStatus.state = 'stopped';
+      currentStatus.currentTrack = null;
+      currentStatus.elapsedSec = 0;
+      renderNowPlaying('stopped', null, 0);
+    } else if (action === 'shuffle') {
+      currentStatus.shuffle = !currentStatus.shuffle;
+      document.getElementById('shuffleBtn').classList.toggle('active', currentStatus.shuffle);
+    }
+  }
+  try {
+    await api('/api/control', 'POST', { action });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function togglePlayPause() {
@@ -493,13 +554,20 @@ async function togglePlayPause() {
 async function shufflePlay() {
   const nasne = document.getElementById('nasneSelect').value;
   const bootMode = getAutoBootAction();
+  statusSeq += 1;
   if (bootMode) {
-    await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    try {
+      await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
-  await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
-  pollStatus();
+  try {
+    await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
+  } finally {
+    pollStatus();
+  }
 }
 
 let volTimer = null;
