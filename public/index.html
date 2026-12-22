@@ -5,126 +5,302 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Netjuke-Bridge | NAS-D55HD コントローラー</title>
 <style>
+  /* デフォルト：ソニー製品風（アルミシルバー×クリーンホワイト×ソニーブルー＆ウォームアンバー） */
   :root {
-    --bg: #0f172a;
-    --panel: #1e293b;
-    --panel2: #263348;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #38bdf8;
-    --accent2: #22c55e;
-    --danger: #f43f5e;
+    --bg: #eff1f4;
+    --panel: #ffffff;
+    --panel2: #f4f5f7;
+    --input-bg: #ffffff;
+    --border: #cfd4dc;
+    --border-subtle: #e3e6eb;
+    --text: #1a1c20;
+    --muted: #5f6672;
+    --accent: #0066cc;
+    --accent-hover: #0052a3;
+    --accent-soft: rgba(0, 102, 204, 0.09);
+    --accent-border: rgba(0, 102, 204, 0.28);
+    --gold: #b7791f;
+    --gold-soft: #fefcbf;
+    --gold-border: rgba(183, 121, 31, 0.35);
+    --accent2: #15803d;
+    --accent2-soft: #dcfce7;
+    --accent2-text: #166534;
+    --danger: #d92d20;
+    --danger-soft: #fee4e2;
+    --danger-text: #b42318;
+    --shadow: 0 2px 8px rgba(17, 24, 39, 0.05);
+    --shadow-sticky: 0 6px 20px rgba(17, 24, 39, 0.09);
+    --np-bg: linear-gradient(135deg, #ffffff 0%, #f5f7fa 60%, #edf2f8 100%);
+    --header-line: linear-gradient(90deg, #1a1c20 0%, #0066cc 60%, #d69e2e 100%);
+    --row-alt: #f9fafb;
+    --progress-track: #dfe3ea;
   }
+
+  /* ソフトダークテーマ（ソニーのオーディオ機器風ガンメタル×カッパーゴールド） */
+  [data-theme="dark"] {
+    --bg: #1e2024;
+    --panel: #282b30;
+    --panel2: #32363d;
+    --input-bg: #202328;
+    --border: #454a54;
+    --border-subtle: #373b43;
+    --text: #f3f4f6;
+    --muted: #aeb4c0;
+    --accent: #4da3ff;
+    --accent-hover: #7abaff;
+    --accent-soft: rgba(77, 163, 255, 0.15);
+    --accent-border: rgba(77, 163, 255, 0.35);
+    --gold: #ecc94b;
+    --gold-soft: rgba(236, 201, 75, 0.16);
+    --gold-border: rgba(236, 201, 75, 0.4);
+    --accent2: #22c55e;
+    --accent2-soft: rgba(34, 197, 94, 0.18);
+    --accent2-text: #86efac;
+    --danger: #f97066;
+    --danger-soft: rgba(249, 112, 102, 0.18);
+    --danger-text: #fecdd3;
+    --shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    --shadow-sticky: 0 8px 24px rgba(0, 0, 0, 0.42);
+    --np-bg: linear-gradient(135deg, #2a2d33 0%, #242932 100%);
+    --header-line: linear-gradient(90deg, #4da3ff 0%, #ecc94b 100%);
+    --row-alt: rgba(255, 255, 255, 0.02);
+    --progress-track: #3b4049;
+  }
+
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+    font-family: "SST", "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
     background: var(--bg);
     color: var(--text);
+    line-height: 1.5;
+    transition: background 0.2s ease, color 0.2s ease;
   }
-  .container { max-width: 1000px; margin: 0 auto; padding: 16px; }
+  body::before {
+    content: "";
+    display: block;
+    height: 3px;
+    background: var(--header-line);
+  }
+  .container { max-width: 1020px; margin: 0 auto; padding: 18px 16px 28px; }
+
   header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 12px; margin-bottom: 16px;
+    gap: 12px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border-subtle);
   }
-  h1 { margin: 0; font-size: 1.25rem; display: flex; align-items: center; gap: 8px; }
+  h1 {
+    margin: 0; font-size: 1.28rem; font-weight: 700;
+    display: flex; align-items: baseline; gap: 10px; letter-spacing: 0.02em;
+  }
+  .brand-tag {
+    font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 4px;
+    background: var(--text); color: var(--panel);
+  }
+  .sub-model { font-size: 0.84rem; color: var(--muted); font-weight: 500; letter-spacing: 0.03em; }
+  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
   .badge {
-    font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; font-weight: 600;
+    font-size: 0.78rem; padding: 5px 12px; border-radius: 999px; font-weight: 600;
     background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    box-shadow: var(--shadow); display: inline-flex; align-items: center; gap: 6px;
   }
-  .badge.connected { background: rgba(34,197,94,0.15); border-color: var(--accent2); color: #86efac; }
+  .badge::before {
+    content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
+  }
+  .badge.connected {
+    background: var(--accent2-soft); border-color: var(--accent2); color: var(--accent2-text);
+  }
+  .badge.connected::before {
+    background: var(--accent2);
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+  }
+
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 16px; margin-bottom: 16px;
+    background: var(--panel); border: 1px solid var(--border-subtle); border-radius: 10px;
+    padding: 18px; margin-bottom: 16px; box-shadow: var(--shadow);
   }
-  .now-playing { display: flex; flex-direction: column; gap: 12px; }
-  .track-info { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-  .track-title { font-size: 1.15rem; font-weight: 700; }
-  .track-sub { font-size: 0.88rem; color: var(--muted); margin-top: 2px; }
+
+  /* スクロール追従＆プログレスバー付きプレイヤー */
+  .now-playing {
+    position: sticky; top: 10px; z-index: 20;
+    display: flex; flex-direction: column; gap: 12px;
+    background: var(--np-bg);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sticky);
+  }
+  .track-info { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+  .track-title-wrap { flex: 1; min-width: 200px; }
+  .track-title-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .track-title {
+    font-size: 1.18rem; font-weight: 700; color: var(--text);
+  }
+  .state-pill {
+    font-size: 0.68rem; padding: 2px 8px; border-radius: 4px; font-weight: 700; letter-spacing: 0.06em;
+    background: var(--border-subtle); color: var(--muted); flex-shrink: 0;
+  }
+  .state-pill.playing { background: var(--accent); color: #ffffff; }
+  [data-theme="dark"] .state-pill.playing { color: #111827; }
+  .state-pill.paused { background: var(--gold-soft); color: var(--gold); border: 1px solid var(--gold-border); }
+
+  .track-sub { font-size: 0.86rem; color: var(--muted); margin-top: 3px; }
+
+  .progress-wrap {
+    width: 100%; height: 5px; background: var(--progress-track);
+    border-radius: 999px; overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; background: var(--accent);
+    border-radius: 999px; transition: width 0.4s linear;
+  }
+
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   button {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 14px; font-size: 0.9rem; cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
+    border-radius: 6px; padding: 8px 13px; font-size: 0.88rem; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease;
   }
-  button:hover { background: #334155; }
-  button.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700; }
-  button.primary:hover { background: #7dd3fc; }
-  button.active { background: rgba(56,189,248,0.2); border-color: var(--accent); color: var(--accent); }
-  .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.85rem; color: var(--muted); }
-  input[type="range"] { accent-color: var(--accent); width: 120px; }
+  button:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent); color: #ffffff; border-color: var(--accent); font-weight: 700;
+    box-shadow: 0 2px 5px rgba(0, 102, 204, 0.22);
+  }
+  [data-theme="dark"] button.primary { color: #111827; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.active {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 700;
+  }
+  #playPauseBtn { padding: 8px 20px; font-size: 0.94rem; }
+
+  .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.84rem; color: var(--muted); font-weight: 600; }
+  input[type="range"] { accent-color: var(--accent); width: 120px; cursor: pointer; }
+
   .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
   .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
   .filter-bar select { flex: 1; min-width: 180px; max-width: 100%; }
-  select, input[type="text"] {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 9px 12px; font-size: 0.95rem;
+  select, input[type="text"], input[type="number"] {
+    background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 9px 12px; font-size: 0.92rem;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  select:focus, input[type="text"]:focus, input[type="number"]:focus {
+    outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
   }
   input[type="text"] { flex: 1; min-width: 200px; }
-  .meta-line { display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }
-  .track-list { max-height: 55vh; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
-  .track-row {
-    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
-    border-bottom: 1px solid rgba(51,65,85,0.6); cursor: pointer;
+
+  .meta-line { display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; font-weight: 500; }
+  .track-list {
+    max-height: 58vh; overflow-y: auto;
+    border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--panel);
   }
+  .track-row {
+    display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle); border-left: 3px solid transparent;
+    cursor: pointer; transition: background 0.12s;
+  }
+  .track-row:nth-child(even) { background: var(--row-alt); }
   .track-row:last-child { border-bottom: none; }
-  .track-row:hover { background: rgba(56,189,248,0.08); }
-  .track-row.playing { background: rgba(56,189,248,0.16); }
+  .track-row:hover { background: var(--accent-soft); }
+  .track-row.playing {
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+  }
+  .tr-idx {
+    font-size: 0.78rem; color: var(--muted); width: 26px; text-align: right;
+    font-variant-numeric: tabular-nums; flex-shrink: 0;
+  }
+  .track-row.playing .tr-idx { color: var(--accent); font-weight: 700; }
   .tr-main { flex: 1; min-width: 0; }
   .tr-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track-row.playing .tr-name { color: var(--accent); font-weight: 700; }
   .tr-sub { font-size: 0.8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* WALKMAN / Hi-Res風フォーマットバッジ（FLACはゴールド調） */
   .fmt {
-    font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; font-weight: 700;
-    background: var(--bg); color: var(--accent); border: 1px solid var(--border);
+    font-size: 0.7rem; padding: 2px 7px; border-radius: 4px; font-weight: 700; letter-spacing: 0.04em;
+    background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
+    flex-shrink: 0;
   }
-  .dur { font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .btn-sm { padding: 4px 9px; font-size: 0.8rem; }
-  .queue-bar { margin-top: 8px; font-size: 0.82rem; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-  .hint { font-size: 0.82rem; color: var(--muted); background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; }
-  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .fmt.lossless {
+    background: var(--gold-soft); color: var(--gold); border-color: var(--gold-border);
+  }
+
+  .dur { font-size: 0.84rem; color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 600; flex-shrink: 0; }
+  .btn-sm { padding: 5px 10px; font-size: 0.81rem; }
+
+  .queue-bar {
+    padding-top: 10px; border-top: 1px solid var(--border-subtle);
+    font-size: 0.82rem; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  #queueInfo { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .hint {
+    font-size: 0.85rem; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-left: 4px solid var(--accent);
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; box-shadow: var(--shadow);
+  }
+  .hint summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 0.82rem; user-select: none; }
+  .hint-guide { margin-top: 6px; font-size: 0.82rem; color: var(--muted); }
+  .auto-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .toggle-label { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
+
   .auto-banner {
     display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    font-size: 0.85rem; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px;
-    background: rgba(56,189,248,0.12); border: 1px solid var(--accent); color: var(--text);
+    font-size: 0.85rem; font-weight: 600; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px;
+    background: var(--accent-soft); border: 1px solid var(--accent); color: var(--text);
   }
-  .auto-banner.error { background: rgba(244,63,94,0.12); border-color: var(--danger); color: #fecdd3; }
-  .auto-banner.success { background: rgba(34,197,94,0.12); border-color: var(--accent2); color: #bbf7d0; }
-  .auto-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
-  .toggle-label { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
+  .auto-banner.error { background: var(--danger-soft); border-color: var(--danger); color: var(--danger-text); }
+  .auto-banner.success { background: var(--accent2-soft); border-color: var(--accent2); color: var(--accent2-text); }
+
   .modal-backdrop {
-    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 50;
-    align-items: center; justify-content: center; padding: 16px;
+    display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.48); backdrop-filter: blur(3px);
+    z-index: 50; align-items: center; justify-content: center; padding: 16px;
   }
   .modal-backdrop.open { display: flex; }
   .modal {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    width: 100%; max-width: 620px; max-height: 90vh; overflow-y: auto; padding: 18px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    width: 100%; max-width: 620px; max-height: 90vh; overflow-y: auto; padding: 20px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
   }
-  .modal h2 { margin: 0 0 12px 0; font-size: 1.05rem; display: flex; justify-content: space-between; align-items: center; }
+  .modal h2 { margin: 0 0 14px 0; font-size: 1.08rem; display: flex; justify-content: space-between; align-items: center; }
   .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-  .form-row label { font-size: 0.82rem; color: var(--muted); min-width: 150px; }
+  .form-row label { font-size: 0.84rem; color: var(--muted); min-width: 155px; font-weight: 500; }
   .form-row input[type="text"], .form-row input[type="number"], .form-row select {
     flex: 1; min-width: 140px; padding: 7px 10px; font-size: 0.88rem;
-    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
   }
   .key-grid { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
   .key-row {
-    display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: 0.85rem;
+    display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+    background: var(--panel2); border: 1px solid var(--border-subtle); border-radius: 6px; font-size: 0.85rem;
   }
   .key-name { flex: 1; font-weight: 600; }
-  .key-badge { font-size: 0.72rem; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-  .key-badge.ok { border-color: var(--accent2); color: #86efac; background: rgba(34,197,94,0.12); }
-  .modal-msg { font-size: 0.82rem; color: var(--accent); margin-top: 8px; min-height: 1.2em; }
+  .key-badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .key-badge.ok { border-color: var(--accent2); color: var(--accent2-text); background: var(--accent2-soft); font-weight: 600; }
+  .modal-msg { font-size: 0.83rem; color: var(--accent); margin-top: 8px; min-height: 1.2em; font-weight: 600; }
+
+  @media (max-width: 640px) {
+    .now-playing { position: static; }
+    .vol-wrap { width: 100%; margin-left: 0; margin-top: 4px; justify-content: flex-end; }
+    .vol-wrap input[type="range"] { flex: 1; max-width: 220px; }
+    .tr-idx { display: none; }
+  }
 </style>
 </head>
 <body>
 <div class="container">
   <header>
-    <h1>🎵 Netjuke-Bridge <span style="font-size:0.85rem;color:var(--muted);font-weight:400;">for NAS-D55HD</span></h1>
+    <h1>
+      <span class="brand-tag">NETJUKE</span>
+      <span>Netjuke-Bridge</span>
+      <span class="sub-model">NAS-D55HD Controller</span>
+    </h1>
     <div class="header-right">
       <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
+      <button id="themeBtn" class="btn-sm" onclick="toggleTheme()" title="ライト／ダーク切替">🌙 ダーク</button>
       <button class="btn-sm" onclick="openRemoModal()">⚙ Remo設定</button>
     </div>
   </header>
@@ -138,7 +314,6 @@
   </div>
 
   <div id="connectHint" class="hint">
-    <div>NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。</div>
     <div class="auto-opts">
       <button id="autoPowerBtn" class="btn-sm primary" onclick="startAutomation(false)">⚡ 電源ONして接続</button>
       <button id="autoDlnaBtn" class="btn-sm" onclick="startAutomation(true)">📡 電源ON済・DLNA接続のみ</button>
@@ -151,15 +326,27 @@
         </select>
       </label>
     </div>
+    <details>
+      <summary>手動で接続する場合の手順を表示</summary>
+      <div class="hint-guide">
+        NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。
+      </div>
+    </details>
   </div>
 
   <div class="card now-playing">
     <div class="track-info">
-      <div>
-        <div id="npTitle" class="track-title">停止中</div>
+      <div class="track-title-wrap">
+        <div class="track-title-row">
+          <span id="npStatePill" class="state-pill">STOPPED</span>
+          <span id="npTitle" class="track-title">停止中</span>
+        </div>
         <div id="npSub" class="track-sub">下のリストから曲を選んで再生してください</div>
       </div>
       <div id="npTime" class="dur">00:00</div>
+    </div>
+    <div class="progress-wrap" aria-hidden="true">
+      <div id="npProgress" class="progress-fill"></div>
     </div>
     <div class="controls">
       <button onclick="ctrl('prev')">⏮ 前</button>
@@ -205,14 +392,13 @@
       <span id="resultCount"></span>
     </div>
     <div id="trackList" class="track-list"></div>
-    <div style="display:flex;justify-content:center;gap:8px;margin-top:10px;">
+    <div style="display:flex;justify-content:center;gap:8px;margin-top:12px;">
       <button id="prevPageBtn" class="btn-sm" onclick="changePage(-1)">← 前へ</button>
-      <span id="pageInfo" style="font-size:0.85rem;color:var(--muted);align-self:center;"></span>
+      <span id="pageInfo" style="font-size:0.85rem;color:var(--muted);align-self:center;font-weight:600;"></span>
       <button id="nextPageBtn" class="btn-sm" onclick="changePage(1)">次へ →</button>
     </div>
   </div>
 </div>
-
 
 <div id="remoModal" class="modal-backdrop" onclick="if(event.target===this)closeRemoModal()">
   <div class="modal">
@@ -261,6 +447,20 @@
 </div>
 
 <script>
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = theme === 'dark' ? '☀️ ライト' : '🌙 ダーク';
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'light';
+  const next = cur === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('netjuke_ui_theme', next);
+  applyTheme(next);
+}
+applyTheme(localStorage.getItem('netjuke_ui_theme') || 'light');
+
 let currentStatus = null;
 let currentOffset = 0;
 const pageSize = 100;
@@ -269,9 +469,24 @@ let currentTracks = [];
 let searchTimer = null;
 
 function fmtSec(s) {
-  const m = Math.floor(s / 60);
-  const r = s % 60;
+  const sec = Math.max(0, Math.floor(Number(s) || 0));
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
   return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+}
+
+function parseDurSec(durStr) {
+  if (!durStr || typeof durStr !== 'string') return 0;
+  const parts = durStr.split(':').map(Number);
+  if (parts.some(isNaN)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function isLosslessFormat(fmt) {
+  const f = String(fmt || '').toUpperCase();
+  return f === 'FLAC' || f === 'WAV' || f === 'ALAC' || f === 'LPCM';
 }
 
 function esc(s) {
@@ -291,22 +506,44 @@ async function api(path, method='GET', body=null) {
 let statusSeq = 0;
 
 function renderNowPlaying(state, track, elapsedSec = 0) {
+  const pill = document.getElementById('npStatePill');
+  const prog = document.getElementById('npProgress');
+
+  pill.classList.remove('playing', 'paused');
+  if (state === 'playing') {
+    pill.textContent = 'PLAYING';
+    pill.classList.add('playing');
+  } else if (state === 'paused') {
+    pill.textContent = 'PAUSED';
+    pill.classList.add('paused');
+  } else {
+    pill.textContent = 'STOPPED';
+  }
+
   if (track) {
     document.getElementById('npTitle').textContent = track.title;
     document.getElementById('npSub').textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
     document.getElementById('npTime').textContent = `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
+    const totalSec = parseDurSec(track.duration);
+    const pct = totalSec > 0 ? Math.min(100, Math.max(0, (elapsedSec / totalSec) * 100)) : 0;
+    prog.style.width = `${pct}%`;
   } else {
     document.getElementById('npTitle').textContent = '停止中';
     document.getElementById('npSub').textContent = '下のリストから曲を選んで再生してください';
     document.getElementById('npTime').textContent = '00:00';
+    prog.style.width = '0%';
   }
+
   const pp = document.getElementById('playPauseBtn');
   pp.textContent = state === 'playing' ? '⏸ 一時停止' : '▶ 再生';
 
   const curId = track ? track.id : null;
   document.querySelectorAll('#trackList .track-row').forEach((row, idx) => {
     const t = currentTracks[idx];
-    row.classList.toggle('playing', Boolean(t && curId && t.id === curId));
+    const isCur = Boolean(t && curId && t.id === curId);
+    row.classList.toggle('playing', isCur);
+    const idxEl = row.querySelector('.tr-idx');
+    if (idxEl) idxEl.textContent = isCur ? '♪' : String(currentOffset + idx + 1);
   });
 }
 
@@ -451,17 +688,22 @@ async function loadTracks(offset = 0) {
   document.getElementById('resultCount').textContent = `${data.total.toLocaleString()} 件ヒット`;
   const curId = currentStatus?.currentTrack?.id;
   const listEl = document.getElementById('trackList');
-  listEl.innerHTML = data.tracks.map((t, idx) => `
-    <div class="track-row ${t.id === curId ? 'playing' : ''}" onclick="playFromList(${idx})">
-      <div class="tr-main">
-        <div class="tr-name">${esc(t.title)}</div>
-        <div class="tr-sub">${esc(t.artist)} ${t.album ? '— ' + esc(t.album) : ''}</div>
+  listEl.innerHTML = data.tracks.map((t, idx) => {
+    const isCur = t.id === curId;
+    const fmtClass = isLosslessFormat(t.format) ? 'fmt lossless' : 'fmt';
+    return `
+      <div class="track-row ${isCur ? 'playing' : ''}" onclick="playFromList(${idx})">
+        <span class="tr-idx">${isCur ? '♪' : offset + idx + 1}</span>
+        <div class="tr-main">
+          <div class="tr-name">${esc(t.title)}</div>
+          <div class="tr-sub">${esc(t.artist)} ${t.album ? '— ' + esc(t.album) : ''}</div>
+        </div>
+        <span class="${fmtClass}">${esc(t.format)}</span>
+        <span class="dur">${esc(t.duration)}</span>
+        <button class="btn-sm" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">+キュー</button>
       </div>
-      <span class="fmt">${esc(t.format)}</span>
-      <span class="dur">${esc(t.duration)}</span>
-      <button class="btn-sm" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">+キュー</button>
-    </div>
-  `).join('') || '<div style="padding:20px;text-align:center;color:var(--muted);">曲が見つかりません</div>';
+    `;
+  }).join('') || '<div style="padding:24px;text-align:center;color:var(--muted);">曲が見つかりません</div>';
 
   const page = Math.floor(offset / pageSize) + 1;
   const totalPages = Math.max(1, Math.ceil(lastTotal / pageSize));
@@ -600,7 +842,7 @@ function getAutoBootAction() {
   const sel = document.getElementById('autoBootMode');
   const connected = currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0;
   if (!sel || connected || sel.value === 'off') return null;
-  return sel.value; // 'dlna_only' | 'power_and_dlna'
+  return sel.value;
 }
 
 function saveAutoBootPref() {
