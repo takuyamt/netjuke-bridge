@@ -336,7 +336,7 @@ function spawnFfmpegForTrack(track, lowLatency) {
 
   proc.on('close', (code) => {
     if (player.ffmpegProc !== proc) return;
-    if (lowLatency && emittedBytes === 0 && code !== 0) {
+    if (lowLatency && emittedBytes === 0 && player.currentTrack === track && player.state !== 'stopped') {
       console.warn(`[ffmpeg] Low-latency probe returned 0 bytes (exit ${code}), retrying with default options...`);
       spawnFfmpegForTrack(track, false);
       return;

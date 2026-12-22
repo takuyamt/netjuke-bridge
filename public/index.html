@@ -418,8 +418,11 @@ async function playAllVisible() {
   const bootMode = getAutoBootAction();
   if (bootMode) {
     statusSeq += 1;
-    await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    try {
+      await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
   statusSeq += 1;
@@ -429,8 +432,11 @@ async function playAllVisible() {
     currentStatus.elapsedSec = 0;
   }
   renderNowPlaying('playing', first, 0);
-  await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
-  pollStatus();
+  try {
+    await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function loadTracks(offset = 0) {
@@ -481,8 +487,11 @@ async function playFromList(idx) {
   const bootMode = getAutoBootAction();
   if (bootMode) {
     statusSeq += 1;
-    await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    try {
+      await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
   statusSeq += 1;
@@ -492,8 +501,11 @@ async function playFromList(idx) {
     currentStatus.elapsedSec = 0;
   }
   renderNowPlaying('playing', t, 0);
-  await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
-  pollStatus();
+  try {
+    await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function addQueue(trackId) {
@@ -525,8 +537,11 @@ async function ctrl(action) {
       document.getElementById('shuffleBtn').classList.toggle('active', currentStatus.shuffle);
     }
   }
-  await api('/api/control', 'POST', { action });
-  pollStatus();
+  try {
+    await api('/api/control', 'POST', { action });
+  } finally {
+    pollStatus();
+  }
 }
 
 async function togglePlayPause() {
@@ -541,12 +556,18 @@ async function shufflePlay() {
   const bootMode = getAutoBootAction();
   statusSeq += 1;
   if (bootMode) {
-    await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
-    pollStatus();
+    try {
+      await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
+    } finally {
+      pollStatus();
+    }
     return;
   }
-  await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
-  pollStatus();
+  try {
+    await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
+  } finally {
+    pollStatus();
+  }
 }
 
 let volTimer = null;
