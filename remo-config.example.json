@@ -1,0 +1,33 @@
+{
+  "mode": "local",
+  "local": {
+    "ip": "192.168.11.xxx"
+  },
+  "cloud": {
+    "tokenEnv": "NATURE_REMO_TOKEN",
+    "signalIds": {
+      "power": "",
+      "home_network": "",
+      "up": "",
+      "down": "",
+      "enter": "",
+      "back": "",
+      "play": ""
+    }
+  },
+  "signals": {},
+  "netjuke": {
+    "ip": "",
+    "bootWaitMs": 15000,
+    "minBootWaitMs": 3000,
+    "keyIntervalMs": 700,
+    "maxServerSearchTries": 6,
+    "browseTimeoutMs": 3000,
+    "streamTimeoutMs": 10000
+  },
+  "sequences": {
+    "openDlnaMenu": [
+      { "key": "home_network", "delayMs": 2500 }
+    ]
+  }
+}
