@@ -4,7 +4,10 @@ const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { EventEmitter } = require('events');
 const ffmpegPath = require('ffmpeg-static');
+const { RemoClient } = require('./lib/remo-client');
+const { AutomationRunner } = require('./lib/automation');
 
 // ---- Configuration ----
 const HTTP_PORT = 49200;
@@ -198,6 +201,37 @@ async function indexAllNasnes() {
 
 // ---- Audio Streaming Engine (ffmpeg -> paced LPCM -> DLNA clients) ----
 const liveClients = new Set();
+const dlnaEvents = new EventEmitter();
+const remoClient = new RemoClient(path.join(__dirname, 'remo-config.json'));
+
+function startPlaybackFromOptions(opts) {
+  if (!opts) return;
+  if (opts.trackId) {
+    const found = getAllTracks().find((t) => t.id === opts.trackId);
+    if (!found) return;
+    if (Array.isArray(opts.queueIds)) {
+      const map = new Map(getAllTracks().map((t) => [t.id, t]));
+      player.queue = opts.queueIds.map((id) => map.get(id)).filter(Boolean);
+    }
+    playTrack(found, true);
+    return;
+  }
+  if (opts.shuffle) {
+    player.shuffle = true;
+    const pool = getAllTracks(opts.nasne && opts.nasne !== 'all' ? opts.nasne : null);
+    if (pool.length > 0) {
+      const rand = pool[Math.floor(Math.random() * pool.length)];
+      playTrack(rand, true);
+    }
+  }
+}
+
+const automation = new AutomationRunner({
+  remoClient,
+  dlnaEvents,
+  isConnected: () => liveClients.size > 0,
+  onStartPlayback: startPlaybackFromOptions,
+});
 const SILENCE_CHUNK = Buffer.alloc(CHUNK_BYTES, 0);
 
 const player = {
@@ -593,6 +627,9 @@ const server = http.createServer(async (req, res) => {
       shuffle: player.shuffle,
       queue: player.queue.slice(0, 50),
       queueCount: player.queue.length,
+      automation: automation.getStatus(),
+      remoReady: remoClient.isReady(false),
+      remoConfigured: remoClient.isConfigured(),
       nasnes: NASNES.map((n) => ({
         ip: n.ip,
         name: n.name,
@@ -751,8 +788,67 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
+  // Nature Remo & Automation API
+  if (pathname === '/api/automation/status' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      ...automation.getStatus(),
+      connected: liveClients.size > 0,
+      remo: remoClient.getPublicConfig(),
+    });
+  }
+
+  if (pathname === '/api/automation/start' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const result = automation.start(body || {});
+      return sendJson(res, result.ok ? 200 : 400, result);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
+  if (pathname === '/api/automation/cancel' && req.method === 'POST') {
+    return sendJson(res, 200, automation.cancel());
+  }
+
+  if (pathname === '/api/remo/config' && req.method === 'GET') {
+    return sendJson(res, 200, remoClient.getPublicConfig());
+  }
+
+  if (pathname === '/api/remo/config' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const updated = remoClient.updateConfig(body);
+      return sendJson(res, 200, { ok: true, config: updated });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
+  if (pathname === '/api/remo/learn' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const learned = await remoClient.learnKey(body && body.key);
+      return sendJson(res, 200, { ok: true, learned, config: remoClient.getPublicConfig() });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
+  if (pathname === '/api/remo/test' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const sent = await remoClient.sendKey(body && body.key);
+      return sendJson(res, 200, sent);
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: e.message });
+    }
+  }
+
   // DLNA Endpoints
   if (pathname === '/description.xml') {
+    const reqIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    dlnaEvents.emit('dlna:description', { ip: reqIp });
     res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
     return res.end(DEVICE_DESC_XML);
   }
@@ -773,7 +869,11 @@ const server = http.createServer(async (req, res) => {
       if (soapAction.includes('Browse')) {
         const objM = body.match(/<ObjectID[^>]*>(.*?)<\/ObjectID>/i);
         const flagM = body.match(/<BrowseFlag[^>]*>(.*?)<\/BrowseFlag>/i);
-        const { didl, count, total } = buildDidl(objM ? objM[1] : '0', flagM ? flagM[1] : 'BrowseDirectChildren');
+        const objectId = objM ? objM[1] : '0';
+        const browseFlag = flagM ? flagM[1] : 'BrowseDirectChildren';
+        const reqIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+        dlnaEvents.emit('dlna:browse', { ip: reqIp, objectId, browseFlag });
+        const { didl, count, total } = buildDidl(objectId, browseFlag);
         const resp = soapEnvelope(
           'urn:schemas-upnp-org:service:ContentDirectory:1',
           'Browse',
@@ -832,6 +932,7 @@ const server = http.createServer(async (req, res) => {
 
     const client = { ip: clientIp, res, bytesSent: prefill.length };
     liveClients.add(client);
+    dlnaEvents.emit('dlna:stream_connected', { ip: clientIp });
 
     req.on('close', () => {
       liveClients.delete(client);
@@ -885,6 +986,7 @@ ssdp.on('message', (msg, rinfo) => {
   if (!text.startsWith('M-SEARCH')) return;
   const stMatch = text.match(/^ST:\s*(.+)$/im);
   const st = stMatch ? stMatch[1].trim() : '';
+  dlnaEvents.emit('ssdp:msearch', { ip: rinfo.address, st });
   const matching =
     st === 'ssdp:all'
       ? NTS_TARGETS

@@ -82,17 +82,68 @@
   .btn-sm { padding: 4px 9px; font-size: 0.8rem; }
   .queue-bar { margin-top: 8px; font-size: 0.82rem; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
   .hint { font-size: 0.82rem; color: var(--muted); background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.25); border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; }
+  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .auto-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-size: 0.85rem; border-radius: 8px; padding: 10px 12px; margin-bottom: 16px;
+    background: rgba(56,189,248,0.12); border: 1px solid var(--accent); color: var(--text);
+  }
+  .auto-banner.error { background: rgba(244,63,94,0.12); border-color: var(--danger); color: #fecdd3; }
+  .auto-banner.success { background: rgba(34,197,94,0.12); border-color: var(--accent2); color: #bbf7d0; }
+  .auto-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
+  .toggle-label { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 50;
+    align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: 100%; max-width: 620px; max-height: 90vh; overflow-y: auto; padding: 18px;
+  }
+  .modal h2 { margin: 0 0 12px 0; font-size: 1.05rem; display: flex; justify-content: space-between; align-items: center; }
+  .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .form-row label { font-size: 0.82rem; color: var(--muted); min-width: 150px; }
+  .form-row input[type="text"], .form-row input[type="number"], .form-row select {
+    flex: 1; min-width: 140px; padding: 7px 10px; font-size: 0.88rem;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .key-grid { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+  .key-row {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px; font-size: 0.85rem;
+  }
+  .key-name { flex: 1; font-weight: 600; }
+  .key-badge { font-size: 0.72rem; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .key-badge.ok { border-color: var(--accent2); color: #86efac; background: rgba(34,197,94,0.12); }
+  .modal-msg { font-size: 0.82rem; color: var(--accent); margin-top: 8px; min-height: 1.2em; }
 </style>
 </head>
 <body>
 <div class="container">
   <header>
     <h1>🎵 Netjuke-Bridge <span style="font-size:0.85rem;color:var(--muted);font-weight:400;">for NAS-D55HD</span></h1>
-    <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
+    <div class="header-right">
+      <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
+      <button class="btn-sm" onclick="openRemoModal()">⚙ Remo設定</button>
+    </div>
   </header>
 
+  <div id="autoBanner" class="auto-banner">
+    <span id="autoBannerText"></span>
+    <button id="autoCancelBtn" class="btn-sm" onclick="cancelAutomation()">✕ キャンセル</button>
+  </div>
+
   <div id="connectHint" class="hint">
-    NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。
+    <div>NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。</div>
+    <div class="auto-opts">
+      <button id="autoPowerBtn" class="btn-sm primary" onclick="startAutomation(false)">⚡ 電源ONして接続</button>
+      <button id="autoDlnaBtn" class="btn-sm" onclick="startAutomation(true)">📡 電源ON済・DLNA接続のみ</button>
+      <label class="toggle-label">
+        <input id="autoBootOnPlay" type="checkbox" onchange="saveAutoBootPref()" />
+        未接続時に選曲で自動起動
+      </label>
+    </div>
   </div>
 
   <div class="card now-playing">
@@ -155,6 +206,48 @@
   </div>
 </div>
 
+
+<div id="remoModal" class="modal-backdrop" onclick="if(event.target===this)closeRemoModal()">
+  <div class="modal">
+    <h2>
+      <span>⚙ Nature Remo 2 自動起動設定</span>
+      <button class="btn-sm" onclick="closeRemoModal()">閉じる</button>
+    </h2>
+    <div class="form-row">
+      <label for="remoMode">連携方式</label>
+      <select id="remoMode">
+        <option value="local">Local API（Nature Remo 2 推奨）</option>
+        <option value="cloud">Cloud API（環境変数 NATURE_REMO_TOKEN）</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="remoLocalIp">Nature Remo IP</label>
+      <input id="remoLocalIp" type="text" placeholder="例: 192.168.11.20" />
+    </div>
+    <div class="form-row">
+      <label for="netjukeIp">NAS-D55HD IP（任意）</label>
+      <input id="netjukeIp" type="text" placeholder="空欄なら全クライアント検知" />
+    </div>
+    <div class="form-row">
+      <label for="bootWaitSec">起動待ち最大（秒）</label>
+      <input id="bootWaitSec" type="number" min="3" max="60" value="15" />
+    </div>
+    <div class="form-row">
+      <label for="keyIntervalMs">キー送信間隔（ms）</label>
+      <input id="keyIntervalMs" type="number" min="200" max="3000" step="100" value="700" />
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+      <button class="btn-sm primary" onclick="saveRemoConfig()">設定を保存</button>
+    </div>
+
+    <div style="font-size:0.82rem;color:var(--muted);margin-bottom:6px;">
+      <b>リモコン信号の学習（Local API）</b>: NAS-D55HD のリモコンを Nature Remo 2 に向けて押した直後に「信号を取込」をクリックしてください。
+    </div>
+    <div id="remoKeyGrid" class="key-grid"></div>
+    <div id="remoModalMsg" class="modal-msg"></div>
+  </div>
+</div>
+
 <script>
 let currentStatus = null;
 let currentOffset = 0;
@@ -199,6 +292,8 @@ async function pollStatus() {
       badge.classList.remove('connected');
       hint.style.display = 'block';
     }
+
+    updateAutoBanner(s.automation);
 
     if (s.currentTrack) {
       document.getElementById('npTitle').textContent = s.currentTrack.title;
@@ -296,6 +391,11 @@ async function playAllVisible() {
   if (currentTracks.length === 0) return;
   const first = currentTracks[0];
   const restIds = currentTracks.slice(1).map(x => x.id);
+  if (shouldAutoBoot()) {
+    await api('/api/automation/start', 'POST', { trackId: first.id, queueIds: restIds });
+    pollStatus();
+    return;
+  }
   await api('/api/play', 'POST', { trackId: first.id, queueIds: restIds });
   pollStatus();
 }
@@ -345,6 +445,11 @@ async function playFromList(idx) {
   const t = currentTracks[idx];
   if (!t) return;
   const nextIds = currentTracks.slice(idx + 1, idx + 31).map(x => x.id);
+  if (shouldAutoBoot()) {
+    await api('/api/automation/start', 'POST', { trackId: t.id, queueIds: nextIds });
+    pollStatus();
+    return;
+  }
   await api('/api/play', 'POST', { trackId: t.id, queueIds: nextIds });
   pollStatus();
 }
@@ -373,6 +478,11 @@ async function togglePlayPause() {
 
 async function shufflePlay() {
   const nasne = document.getElementById('nasneSelect').value;
+  if (shouldAutoBoot()) {
+    await api('/api/automation/start', 'POST', { shuffle: true, nasne });
+    pollStatus();
+    return;
+  }
   await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
   pollStatus();
 }
@@ -389,6 +499,135 @@ async function reindex() {
   pollStatus();
 }
 
+const REMO_KEY_LABELS = [
+  { key: 'power', label: '電源 (power)', required: true },
+  { key: 'home_network', label: 'ホームネットワーク (home_network)', required: true },
+  { key: 'down', label: '下キー (down)', required: true },
+  { key: 'enter', label: '決定 (enter)', required: true },
+  { key: 'back', label: '戻る (back)', required: true },
+  { key: 'play', label: '再生 (play・任意)', required: false },
+  { key: 'up', label: '上キー (up・任意)', required: false },
+];
+
+function shouldAutoBoot() {
+  const cb = document.getElementById('autoBootOnPlay');
+  const connected = currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0;
+  return Boolean(cb && cb.checked && !connected);
+}
+
+function saveAutoBootPref() {
+  const cb = document.getElementById('autoBootOnPlay');
+  localStorage.setItem('netjuke_auto_boot', cb.checked ? '1' : '0');
+}
+
+function initAutoBootPref() {
+  const cb = document.getElementById('autoBootOnPlay');
+  if (cb) cb.checked = localStorage.getItem('netjuke_auto_boot') === '1';
+}
+
+function updateAutoBanner(auto) {
+  const banner = document.getElementById('autoBanner');
+  const text = document.getElementById('autoBannerText');
+  const cancelBtn = document.getElementById('autoCancelBtn');
+  if (!auto || auto.state === 'idle') {
+    banner.style.display = 'none';
+    return;
+  }
+  banner.style.display = 'flex';
+  banner.classList.remove('error', 'success');
+  if (auto.state === 'failed') banner.classList.add('error');
+  if (auto.state === 'succeeded') banner.classList.add('success');
+  text.textContent = auto.message || auto.state;
+  cancelBtn.style.display = auto.state === 'running' ? 'inline-block' : 'none';
+}
+
+async function startAutomation(skipPowerOn) {
+  const res = await api('/api/automation/start', 'POST', { skipPowerOn });
+  if (!res.ok && res.error) {
+    updateAutoBanner({ state: 'failed', message: res.error });
+  }
+  pollStatus();
+}
+
+async function cancelAutomation() {
+  await api('/api/automation/cancel', 'POST');
+  pollStatus();
+}
+
+async function openRemoModal() {
+  document.getElementById('remoModal').classList.add('open');
+  document.getElementById('remoModalMsg').textContent = '';
+  const cfg = await api('/api/remo/config');
+  renderRemoConfig(cfg);
+}
+
+function closeRemoModal() {
+  document.getElementById('remoModal').classList.remove('open');
+}
+
+function renderRemoConfig(cfg) {
+  document.getElementById('remoMode').value = cfg.mode || 'local';
+  document.getElementById('remoLocalIp').value = (cfg.local && cfg.local.ip) || '';
+  document.getElementById('netjukeIp').value = (cfg.netjuke && cfg.netjuke.ip) || '';
+  document.getElementById('bootWaitSec').value = Math.round(((cfg.netjuke && cfg.netjuke.bootWaitMs) || 15000) / 1000);
+  document.getElementById('keyIntervalMs').value = (cfg.netjuke && cfg.netjuke.keyIntervalMs) || 700;
+
+  const learned = new Set(cfg.learnedKeys || []);
+  const grid = document.getElementById('remoKeyGrid');
+  grid.innerHTML = REMO_KEY_LABELS.map(item => {
+    const isOk = learned.has(item.key);
+    return `
+      <div class="key-row">
+        <span class="key-name">${esc(item.label)}</span>
+        <span class="key-badge ${isOk ? 'ok' : ''}">${isOk ? '学習済' : (item.required ? '未学習(必須)' : '未学習')}</span>
+        <button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>
+        <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
+      </div>
+    `;
+  }).join('');
+}
+
+async function saveRemoConfig() {
+  const msg = document.getElementById('remoModalMsg');
+  msg.textContent = '保存中...';
+  const payload = {
+    mode: document.getElementById('remoMode').value,
+    local: { ip: document.getElementById('remoLocalIp').value.trim() },
+    netjuke: {
+      ip: document.getElementById('netjukeIp').value.trim(),
+      bootWaitMs: Number(document.getElementById('bootWaitSec').value) * 1000,
+      keyIntervalMs: Number(document.getElementById('keyIntervalMs').value),
+    },
+  };
+  const res = await api('/api/remo/config', 'POST', payload);
+  if (res.ok) {
+    renderRemoConfig(res.config);
+    msg.textContent = '設定を保存しました。';
+  } else {
+    msg.textContent = `エラー: ${res.error || '保存失敗'}`;
+  }
+}
+
+async function learnRemoKey(key) {
+  const msg = document.getElementById('remoModalMsg');
+  msg.textContent = `「${key}」の信号を取り込んでいます...`;
+  const res = await api('/api/remo/learn', 'POST', { key });
+  if (res.ok) {
+    renderRemoConfig(res.config);
+    msg.textContent = `「${key}」を学習しました（${res.learned.length}パルス）。`;
+  } else {
+    msg.textContent = `取込失敗: ${res.error}`;
+  }
+}
+
+async function testRemoKey(key) {
+  const msg = document.getElementById('remoModalMsg');
+  msg.textContent = `「${key}」を送信中...`;
+  const res = await api('/api/remo/test', 'POST', { key });
+  msg.textContent = res.ok ? `「${key}」を送信しました。` : `送信失敗: ${res.error}`;
+}
+
+initAutoBootPref();
 pollStatus();
 setInterval(pollStatus, 1500);
 </script>
