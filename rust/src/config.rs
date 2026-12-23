@@ -1,0 +1,222 @@
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+pub const UDN: &str = "uuid:a1b2c3d4-5555-4444-8888-001122334466";
+pub const FRIENDLY_NAME: &str = "Netjuke-Bridge";
+pub const CHANNELS: u32 = 2;
+pub const BYTES_PER_SAMPLE: u32 = 2;
+pub const FRAME_BYTES: usize = (CHANNELS * BYTES_PER_SAMPLE) as usize; // 4 bytes
+pub const LIVE_CONTENT_LENGTH: u64 = 2_147_480_000; // ~2GB continuous LPCM
+
+pub const NASNES: &[(&str, &str)] = &[
+    ("192.168.11.4", "nasne-1 (.4)"),
+    ("192.168.11.5", "nasne-2 (.5)"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlnaStreamMode {
+    Default,
+    LiveFlags,
+    Chunked,
+}
+
+impl DlnaStreamMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DlnaStreamMode::Default => "default",
+            DlnaStreamMode::LiveFlags => "live_flags",
+            DlnaStreamMode::Chunked => "chunked",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub http_port: u16,
+    pub local_ip: Ipv4Addr,
+    pub sample_rate: u32,
+    pub stream_mode: DlnaStreamMode,
+    pub byte_rate: usize,
+    pub tick_ms: u64,
+    pub chunk_bytes: usize,
+    pub prefill_ms: u64,
+    pub prefill_bytes: usize,
+    pub ffmpeg_path: PathBuf,
+    pub remo_config_path: PathBuf,
+    pub disable_ssdp: bool,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Self {
+        let http_port = std::env::var("HTTP_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(49200);
+
+        let sample_rate = match std::env::var("SAMPLE_RATE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            Some(44100) | None => 44100,
+            Some(48000) => 48000,
+            Some(other) => {
+                eprintln!("[Audio] Unsupported SAMPLE_RATE={other}, falling back to 44100");
+                44100
+            }
+        };
+
+        // Default to chunked based on verified NAS-D55HD behavior (no 2GB limit)
+        let stream_mode = match std::env::var("DLNA_STREAM_MODE")
+            .unwrap_or_else(|_| "chunked".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "chunked" => DlnaStreamMode::Chunked,
+            "default" => DlnaStreamMode::Default,
+            "live_flags" => DlnaStreamMode::LiveFlags,
+            other => {
+                eprintln!("[Audio] Unsupported DLNA_STREAM_MODE={other}, falling back to chunked");
+                DlnaStreamMode::Chunked
+            }
+        };
+
+        let byte_rate = (sample_rate as usize) * FRAME_BYTES;
+
+        let tick_ms = resolve_tick_ms(byte_rate);
+        let chunk_bytes = (byte_rate * tick_ms as usize) / 1000;
+
+        let prefill_ms = std::env::var("PREFILL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v <= 1000)
+            .unwrap_or(150);
+        let prefill_bytes = (((byte_rate * prefill_ms as usize) / 1000) / FRAME_BYTES) * FRAME_BYTES;
+
+        let local_ip = detect_local_ip();
+        let ffmpeg_path = resolve_ffmpeg_path();
+        let remo_config_path = resolve_remo_config_path();
+        let disable_ssdp = std::env::var("DISABLE_SSDP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        Self {
+            http_port,
+            local_ip,
+            sample_rate,
+            stream_mode,
+            byte_rate,
+            tick_ms,
+            chunk_bytes,
+            prefill_ms,
+            prefill_bytes,
+            ffmpeg_path,
+            remo_config_path,
+            disable_ssdp,
+        }
+    }
+
+    pub fn location_url(&self) -> String {
+        format!("http://{}:{}/description.xml", self.local_ip, self.http_port)
+    }
+
+    pub fn audio_mime(&self) -> String {
+        format!("audio/L16;rate={};channels={}", self.sample_rate, CHANNELS)
+    }
+
+    pub fn dlna_content_features(&self) -> &'static str {
+        match self.stream_mode {
+            DlnaStreamMode::Default => "DLNA.ORG_PN=LPCM;DLNA.ORG_OP=01;DLNA.ORG_CI=0",
+            DlnaStreamMode::LiveFlags | DlnaStreamMode::Chunked => {
+                "DLNA.ORG_PN=LPCM;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+            }
+        }
+    }
+
+    pub fn dlna_protocol_info(&self) -> String {
+        format!("http-get:*:{}:{}", self.audio_mime(), self.dlna_content_features())
+    }
+
+    pub fn live_duration_str(&self) -> String {
+        let total_sec = (LIVE_CONTENT_LENGTH as f64) / (self.byte_rate as f64);
+        let h = (total_sec / 3600.0).floor() as u64;
+        let m = ((total_sec % 3600.0) / 60.0).floor() as u64;
+        let s = (total_sec % 60.0).floor() as u64;
+        format!("{h}:{m:02}:{s:02}.000")
+    }
+}
+
+fn resolve_tick_ms(byte_rate: usize) -> u64 {
+    if let Ok(raw_str) = std::env::var("TICK_MS") {
+        if let Ok(raw) = raw_str.parse::<u64>() {
+            if (10..=200).contains(&raw) {
+                let num = byte_rate * (raw as usize);
+                if num % 1000 == 0 && (num / 1000) % FRAME_BYTES == 0 {
+                    return raw;
+                }
+                eprintln!("[Audio] Invalid TICK_MS={raw} (not 4B-aligned), falling back to 20ms");
+            }
+        }
+    }
+    20
+}
+
+fn detect_local_ip() -> Ipv4Addr {
+    if let Ok(ip_str) = std::env::var("LOCAL_IP") {
+        if let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() {
+            return ip;
+        }
+    }
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let std::net::IpAddr::V4(v4) = iface.ip() {
+                if !v4.is_loopback() && v4.octets()[0..3] == [192, 168, 11] {
+                    return v4;
+                }
+            }
+        }
+    }
+    Ipv4Addr::new(192, 168, 11, 53)
+}
+
+fn resolve_ffmpeg_path() -> PathBuf {
+    if let Ok(p) = std::env::var("FFMPEG_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let candidates = [
+        "./ffmpeg.exe",
+        "./ffmpeg",
+        "./node_modules/ffmpeg-static/ffmpeg.exe",
+        "../node_modules/ffmpeg-static/ffmpeg.exe",
+        "./node_modules/ffmpeg-static/ffmpeg",
+        "../node_modules/ffmpeg-static/ffmpeg",
+    ];
+    for c in candidates {
+        let path = Path::new(c);
+        if path.exists() {
+            return path.to_path_buf();
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
+fn resolve_remo_config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("REMO_CONFIG_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let local = Path::new("remo-config.json");
+    if local.exists() {
+        return local.to_path_buf();
+    }
+    let parent = Path::new("../remo-config.json");
+    if parent.exists() {
+        return parent.to_path_buf();
+    }
+    local.to_path_buf()
+}
