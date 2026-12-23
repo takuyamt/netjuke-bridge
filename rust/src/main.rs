@@ -438,9 +438,10 @@ async fn api_automation_status(State(st): State<Arc<AppState>>) -> Json<Value> {
 
 async fn api_automation_start(
     State(st): State<Arc<AppState>>,
-    Json(body): Json<AutomationStartOptions>,
+    body: Option<Json<AutomationStartOptions>>,
 ) -> (StatusCode, Json<Value>) {
-    let res = st.automation.start(body);
+    let opts = body.map(|Json(b)| b).unwrap_or_default();
+    let res = st.automation.start(opts);
     let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     (if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST }, Json(res))
 }

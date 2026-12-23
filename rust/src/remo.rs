@@ -400,7 +400,8 @@ impl RemoClient {
             .as_object()
             .ok_or_else(|| "Invalid config payload".to_string())?;
 
-        let mut cfg = self.config.lock().unwrap().clone();
+        let mut guard = self.config.lock().unwrap();
+        let mut cfg = guard.clone();
 
         if let Some(mode) = obj.get("mode").and_then(|v| v.as_str()) {
             if mode == "local" || mode == "cloud" {
@@ -476,7 +477,8 @@ impl RemoClient {
         }
 
         self.save_to_disk(&cfg)?;
-        *self.config.lock().unwrap() = cfg;
+        *guard = cfg;
+        drop(guard);
         Ok(self.get_public_config())
     }
 
@@ -548,7 +550,8 @@ impl RemoClient {
             data: sig.data,
         };
 
-        let mut cfg = self.config.lock().unwrap().clone();
+        let mut guard = self.config.lock().unwrap();
+        let mut cfg = guard.clone();
         let mut duplicate_of = None;
         for (existing_key, existing_sig) in &cfg.signals {
             if existing_key == key_name {
@@ -577,7 +580,8 @@ impl RemoClient {
             message: m,
             duplicate_of: None,
         })?;
-        *self.config.lock().unwrap() = cfg;
+        *guard = cfg;
+        drop(guard);
 
         Ok(LearnResult {
             key: key_name.to_string(),

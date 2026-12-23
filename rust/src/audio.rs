@@ -454,8 +454,11 @@ impl AudioEngine {
             let mut emitted_bytes: u64 = 0;
 
             loop {
-                // Backpressure when buffer is full
+                // Backpressure when buffer is full (register Notified before locking to avoid lost wakeups)
                 loop {
+                    let notified = engine.buf_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     let (stale, full) = {
                         let guard = engine.inner.lock().unwrap();
                         (
@@ -470,7 +473,7 @@ impl AudioEngine {
                     if !full {
                         break;
                     }
-                    engine.buf_notify.notified().await;
+                    notified.await;
                 }
 
                 match stdout.read(&mut read_buf).await {
@@ -579,6 +582,7 @@ impl AudioEngine {
                                 guard.elapsed_bytes += chunk_bytes as u64;
                                 wrote_audio = true;
                             } else {
+                                guard.ffmpeg_ended = false;
                                 trigger_next = true;
                             }
                         }

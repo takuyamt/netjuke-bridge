@@ -115,13 +115,31 @@ impl AutomationRunner {
         }
     }
 
-    fn set_step(&self, step: &str, message: String) {
+    fn set_step(&self, run_id: u64, step: &str, message: String) {
         {
             let mut g = self.inner.lock().unwrap();
+            if g.run_id != run_id {
+                return;
+            }
             g.step = step.to_string();
             g.message = message.clone();
         }
         println!("[Automation] [{step}] {message}");
+    }
+
+    async fn send_key_checked(
+        &self,
+        key: &str,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<(), ExecErr> {
+        if *cancel_rx.borrow() {
+            return Err(ExecErr::Cancelled);
+        }
+        self.remo.send_key(key).await.map_err(ExecErr::Failed)?;
+        if *cancel_rx.borrow() {
+            return Err(ExecErr::Cancelled);
+        }
+        Ok(())
     }
 
     pub fn cancel(&self) -> serde_json::Value {
@@ -334,8 +352,8 @@ impl AutomationRunner {
 
         // Step 1: Power ON + boot wait
         if !skip_power_on {
-            self.set_step("power_on", "NAS-D55HD の電源ON信号を送信しています...".to_string());
-            self.remo.send_key("power").await.map_err(ExecErr::Failed)?;
+            self.set_step(run_id, "power_on", "NAS-D55HD の電源ON信号を送信しています...".to_string());
+            self.send_key_checked("power", cancel_rx).await?;
 
             let settle = nj.min_boot_wait_ms.min(nj.boot_wait_ms);
             if settle > 0 {
@@ -345,7 +363,7 @@ impl AutomationRunner {
                 } else {
                     format!("NAS-D55HD の起動を待機しています... ({sec}秒)")
                 };
-                self.set_step("boot_wait", msg);
+                self.set_step(run_id, "boot_wait", msg);
                 Self::sleep_cancellable(settle, cancel_rx)
                     .await
                     .map_err(|_| ExecErr::Cancelled)?;
@@ -372,6 +390,7 @@ impl AutomationRunner {
                             _ => "dlna",
                         };
                         self.set_step(
+                            run_id,
                             "boot_wait",
                             format!("NAS-D55HD のネットワーク応答を検知しました ({ev_name})"),
                         );
@@ -415,12 +434,9 @@ impl AutomationRunner {
             seen
         };
 
-        self.set_step("open_dlna_menu", "「ホームネットワーク」画面を開いています...".to_string());
+        self.set_step(run_id, "open_dlna_menu", "「ホームネットワーク」画面を開いています...".to_string());
         for item in &open_seq {
-            if *cancel_rx.borrow() {
-                return Err(ExecErr::Cancelled);
-            }
-            self.remo.send_key(&item.key).await.map_err(ExecErr::Failed)?;
+            self.send_key_checked(&item.key, cancel_rx).await?;
             if item.delay_ms > 0 {
                 Self::sleep_cancellable(item.delay_ms, cancel_rx)
                     .await
@@ -436,6 +452,7 @@ impl AutomationRunner {
         let mut found_server = drain_seen_browse(&mut track_rx);
         if found_server {
             self.set_step(
+                run_id,
                 "find_server",
                 "前回表示していた Netjuke-Bridge への自動接続を検知しました".to_string(),
             );
@@ -454,6 +471,7 @@ impl AutomationRunner {
             }
 
             self.set_step(
+                run_id,
                 "find_server",
                 format!(
                     "Netjuke-Bridge サーバーを探索しています... ({attempt}/{})",
@@ -462,7 +480,7 @@ impl AutomationRunner {
             );
 
             let mut wait_rx = self.dlna_tx.subscribe();
-            self.remo.send_key("enter").await.map_err(ExecErr::Failed)?;
+            self.send_key_checked("enter", cancel_rx).await?;
             let matched = Self::wait_event(&mut wait_rx, nj.browse_timeout_ms, cancel_rx, |ev| {
                 is_direct_browse(ev, "0") || is_direct_browse(ev, "Live")
             })
@@ -472,6 +490,7 @@ impl AutomationRunner {
             if matched.is_some() || drain_seen_browse(&mut track_rx) {
                 found_server = true;
                 self.set_step(
+                    run_id,
                     "find_server",
                     "Netjuke-Bridge へのアクセスを検知しました".to_string(),
                 );
@@ -479,25 +498,27 @@ impl AutomationRunner {
             }
 
             if attempt < nj.max_server_search_tries {
-                self.remo.send_key("back").await.map_err(ExecErr::Failed)?;
+                self.send_key_checked("back", cancel_rx).await?;
                 Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                     .await
                     .map_err(|_| ExecErr::Cancelled)?;
                 if drain_seen_browse(&mut track_rx) {
                     found_server = true;
                     self.set_step(
+                        run_id,
                         "find_server",
                         "Netjuke-Bridge へのアクセスを検知しました".to_string(),
                     );
                     break;
                 }
-                self.remo.send_key("down").await.map_err(ExecErr::Failed)?;
+                self.send_key_checked("down", cancel_rx).await?;
                 Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                     .await
                     .map_err(|_| ExecErr::Cancelled)?;
                 if drain_seen_browse(&mut track_rx) {
                     found_server = true;
                     self.set_step(
+                        run_id,
                         "find_server",
                         "Netjuke-Bridge へのアクセスを検知しました".to_string(),
                     );
@@ -522,8 +543,8 @@ impl AutomationRunner {
             return Ok(());
         }
 
-        self.set_step("enter_live_folder", "「PC Control」フォルダを選択しています...".to_string());
-        self.remo.send_key("down").await.map_err(ExecErr::Failed)?;
+        self.set_step(run_id, "enter_live_folder", "「PC Control」フォルダを選択しています...".to_string());
+        self.send_key_checked("down", cancel_rx).await?;
         Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
             .await
             .map_err(|_| ExecErr::Cancelled)?;
@@ -534,12 +555,13 @@ impl AutomationRunner {
 
         // Step 5: Start "Netjuke Live Stream" (wait for GET /stream/live.pcm)
         self.set_step(
+            run_id,
             "start_stream",
             "「Netjuke Live Stream」の再生を開始しています...".to_string(),
         );
         let play_key = if self.remo.has_key("play") { "play" } else { "enter" };
         let mut stream_rx = self.dlna_tx.subscribe();
-        self.remo.send_key(play_key).await.map_err(ExecErr::Failed)?;
+        self.send_key_checked(play_key, cancel_rx).await?;
         let stream_ev = Self::wait_event(&mut stream_rx, nj.stream_timeout_ms, cancel_rx, |ev| {
             matches!(ev, DlnaEvent::StreamConnected { ip } if ip_matches(ip))
         })
@@ -558,6 +580,7 @@ impl AutomationRunner {
 
     async fn finish_success(&self, run_id: u64) {
         self.set_step(
+            run_id,
             "start_playback",
             "NAS-D55HD と接続しました。再生を開始します...".to_string(),
         );
