@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Netjuke-Bridge | NAS-D55HD コントローラー</title>
+<script>try { document.documentElement.setAttribute('data-theme', localStorage.getItem('netjuke_ui_theme') || 'light'); } catch {}</script>
 <style>
   /* デフォルト：ソニー製品風（アルミシルバー×クリーンホワイト×ソニーブルー＆ウォームアンバー） */
   :root {
@@ -486,7 +487,7 @@ function parseDurSec(durStr) {
 
 function isLosslessFormat(fmt) {
   const f = String(fmt || '').toUpperCase();
-  return f === 'FLAC' || f === 'WAV' || f === 'ALAC' || f === 'LPCM';
+  return f === 'FLAC' || f === 'WAV' || f === 'ALAC' || f === 'LPCM' || f === 'PCM';
 }
 
 function esc(s) {
