@@ -1,0 +1,595 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
+
+use crate::audio::{AudioEngine, PlayOptions};
+use crate::remo::{RemoClient, SequenceStep};
+use crate::ssdp::DlnaEvent;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationStartOptions {
+    #[serde(default)]
+    pub skip_power_on: bool,
+    pub track_id: Option<String>,
+    pub queue_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub shuffle: bool,
+    pub nasne: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPlayStatus {
+    pub track_id: Option<String>,
+    pub shuffle: bool,
+    pub queue_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationStatus {
+    pub state: String,
+    pub step: String,
+    pub message: String,
+    pub error: Option<String>,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub pending_play: Option<PendingPlayStatus>,
+}
+
+struct RunnerInner {
+    state: String,
+    step: String,
+    message: String,
+    error: Option<String>,
+    started_at: Option<u64>,
+    finished_at: Option<u64>,
+    pending_play: Option<PlayOptions>,
+    run_id: u64,
+    cancel_tx: Option<watch::Sender<bool>>,
+}
+
+pub struct AutomationRunner {
+    remo: Arc<RemoClient>,
+    dlna_tx: broadcast::Sender<DlnaEvent>,
+    audio: Arc<AudioEngine>,
+    inner: Mutex<RunnerInner>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn has_playback_payload(opts: &AutomationStartOptions) -> bool {
+    opts.track_id.is_some() || opts.shuffle
+}
+
+impl AutomationRunner {
+    pub fn new(
+        remo: Arc<RemoClient>,
+        dlna_tx: broadcast::Sender<DlnaEvent>,
+        audio: Arc<AudioEngine>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            remo,
+            dlna_tx,
+            audio,
+            inner: Mutex::new(RunnerInner {
+                state: "idle".to_string(),
+                step: "idle".to_string(),
+                message: String::new(),
+                error: None,
+                started_at: None,
+                finished_at: None,
+                pending_play: None,
+                run_id: 0,
+                cancel_tx: None,
+            }),
+        })
+    }
+
+    pub fn get_status(&self) -> AutomationStatus {
+        let g = self.inner.lock().unwrap();
+        Self::status_from(&g)
+    }
+
+    fn status_from(g: &RunnerInner) -> AutomationStatus {
+        AutomationStatus {
+            state: g.state.clone(),
+            step: g.step.clone(),
+            message: g.message.clone(),
+            error: g.error.clone(),
+            started_at: g.started_at,
+            finished_at: g.finished_at,
+            pending_play: g.pending_play.as_ref().map(|p| PendingPlayStatus {
+                track_id: p.track_id.clone(),
+                shuffle: p.shuffle,
+                queue_count: p.queue_ids.as_ref().map(|v| v.len()).unwrap_or(0),
+            }),
+        }
+    }
+
+    fn set_step(&self, step: &str, message: String) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.step = step.to_string();
+            g.message = message.clone();
+        }
+        println!("[Automation] [{step}] {message}");
+    }
+
+    pub fn cancel(&self) -> serde_json::Value {
+        let mut g = self.inner.lock().unwrap();
+        if g.state != "running" {
+            return serde_json::json!({ "ok": true, "state": g.state });
+        }
+        g.run_id += 1;
+        if let Some(tx) = g.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        g.state = "cancelled".to_string();
+        g.step = "cancelled".to_string();
+        g.message = "キャンセルしました".to_string();
+        g.finished_at = Some(now_ms());
+        serde_json::json!({ "ok": true, "state": g.state })
+    }
+
+    pub fn start(self: &Arc<Self>, options: AutomationStartOptions) -> serde_json::Value {
+        let skip_power_on = options.skip_power_on;
+        let has_track = has_playback_payload(&options);
+        let play_opts = if has_track {
+            Some(PlayOptions {
+                track_id: options.track_id.clone(),
+                queue_ids: options.queue_ids.clone(),
+                shuffle: options.shuffle,
+                nasne: options.nasne.clone(),
+            })
+        } else {
+            None
+        };
+
+        // Already running -> replace pending playback only
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.state == "running" {
+                if let Some(po) = play_opts {
+                    g.pending_play = Some(po);
+                }
+                return serde_json::json!({
+                    "ok": true,
+                    "alreadyRunning": true,
+                    "status": Self::status_from(&g)
+                });
+            }
+        }
+
+        // Already connected -> skip IR and play immediately
+        if self.audio.is_connected() {
+            let status = {
+                let mut g = self.inner.lock().unwrap();
+                g.state = "succeeded".to_string();
+                g.step = "start_playback".to_string();
+                g.message = if has_track {
+                    "NAS-D55HD は接続済みのため再生を開始しました".to_string()
+                } else {
+                    "NAS-D55HD はすでに接続済みです".to_string()
+                };
+                g.error = None;
+                let now = now_ms();
+                g.started_at = Some(now);
+                g.finished_at = Some(now);
+                g.pending_play = None;
+                Self::status_from(&g)
+            };
+            if let Some(po) = play_opts {
+                let audio = Arc::clone(&self.audio);
+                tokio::spawn(async move {
+                    audio.start_from_options(po).await;
+                });
+            }
+            return serde_json::json!({
+                "ok": true,
+                "alreadyConnected": true,
+                "status": status
+            });
+        }
+
+        // Validate Remo configuration
+        if !self.remo.is_configured() {
+            let msg = "Nature Remo の接続先（ローカル IP または Cloud トークン）が未設定です".to_string();
+            let mut g = self.inner.lock().unwrap();
+            g.state = "failed".to_string();
+            g.step = "failed".to_string();
+            g.message = msg.clone();
+            g.error = Some(msg.clone());
+            g.finished_at = Some(now_ms());
+            return serde_json::json!({ "ok": false, "error": msg, "status": Self::status_from(&g) });
+        }
+        let missing = self.remo.get_missing_required_keys(skip_power_on);
+        if !missing.is_empty() {
+            let msg = format!("未学習の赤外線キーがあります: {}", missing.join(", "));
+            let mut g = self.inner.lock().unwrap();
+            g.state = "failed".to_string();
+            g.step = "failed".to_string();
+            g.message = msg.clone();
+            g.error = Some(msg.clone());
+            g.finished_at = Some(now_ms());
+            return serde_json::json!({ "ok": false, "error": msg, "status": Self::status_from(&g) });
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (run_id, status) = {
+            let mut g = self.inner.lock().unwrap();
+            g.run_id += 1;
+            g.state = "running".to_string();
+            g.step = "starting".to_string();
+            g.message = "自動起動シーケンスを開始しました".to_string();
+            g.error = None;
+            g.started_at = Some(now_ms());
+            g.finished_at = None;
+            g.pending_play = play_opts;
+            g.cancel_tx = Some(cancel_tx);
+            (g.run_id, Self::status_from(&g))
+        };
+
+        let runner = Arc::clone(self);
+        tokio::spawn(async move {
+            runner.execute(run_id, skip_power_on, cancel_rx).await;
+        });
+
+        serde_json::json!({ "ok": true, "started": true, "status": status })
+    }
+
+    async fn sleep_cancellable(ms: u64, cancel_rx: &mut watch::Receiver<bool>) -> Result<(), ()> {
+        if ms == 0 {
+            return Ok(());
+        }
+        if *cancel_rx.borrow() {
+            return Err(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
+            _ = cancel_rx.changed() => Err(()),
+        }
+    }
+
+    async fn wait_event<F>(
+        rx: &mut broadcast::Receiver<DlnaEvent>,
+        timeout_ms: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+        mut predicate: F,
+    ) -> Result<Option<DlnaEvent>, ()>
+    where
+        F: FnMut(&DlnaEvent) -> bool,
+    {
+        if *cancel_rx.borrow() {
+            return Err(());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Ok(None),
+                _ = cancel_rx.changed() => return Err(()),
+                res = rx.recv() => {
+                    match res {
+                        Ok(ev) if predicate(&ev) => return Ok(Some(ev)),
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return Ok(None),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute(self: Arc<Self>, run_id: u64, skip_power_on: bool, mut cancel_rx: watch::Receiver<bool>) {
+        let res = self.execute_inner(run_id, skip_power_on, &mut cancel_rx).await;
+        match res {
+            Ok(()) => {}
+            Err(ExecErr::Cancelled) => {}
+            Err(ExecErr::Failed(err_msg)) => {
+                let mut g = self.inner.lock().unwrap();
+                if g.run_id != run_id {
+                    return;
+                }
+                g.state = "failed".to_string();
+                g.step = "failed".to_string();
+                g.error = Some(err_msg.clone());
+                g.message = format!("自動起動に失敗しました: {err_msg}");
+                g.finished_at = Some(now_ms());
+                g.cancel_tx = None;
+                eprintln!("[Automation] Failed: {err_msg}");
+            }
+        }
+    }
+
+    async fn execute_inner(
+        &self,
+        run_id: u64,
+        skip_power_on: bool,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), ExecErr> {
+        let cfg = self.remo.get_config_snapshot();
+        let nj = cfg.netjuke;
+        let target_ip = nj.ip;
+
+        let ip_matches = |ip: &str| target_ip.is_empty() || ip.is_empty() || ip == target_ip;
+        let is_direct_browse = |ev: &DlnaEvent, obj_id: &str| match ev {
+            DlnaEvent::Browse {
+                ip,
+                object_id,
+                browse_flag,
+            } => ip_matches(ip) && object_id == obj_id && browse_flag != "BrowseMetadata",
+            _ => false,
+        };
+
+        // Step 1: Power ON + boot wait
+        if !skip_power_on {
+            self.set_step("power_on", "NAS-D55HD の電源ON信号を送信しています...".to_string());
+            self.remo.send_key("power").await.map_err(ExecErr::Failed)?;
+
+            let settle = nj.min_boot_wait_ms.min(nj.boot_wait_ms);
+            if settle > 0 {
+                let sec = (nj.boot_wait_ms as f64 / 1000.0).round() as u64;
+                let msg = if !target_ip.is_empty() {
+                    format!("NAS-D55HD ({target_ip}) の起動を待機しています... (最大{sec}秒)")
+                } else {
+                    format!("NAS-D55HD の起動を待機しています... ({sec}秒)")
+                };
+                self.set_step("boot_wait", msg);
+                Self::sleep_cancellable(settle, cancel_rx)
+                    .await
+                    .map_err(|_| ExecErr::Cancelled)?;
+            }
+
+            let remaining = nj.boot_wait_ms.saturating_sub(settle);
+            if remaining > 0 && !self.audio.is_connected() {
+                let mut rx = self.dlna_tx.subscribe();
+                let ev = Self::wait_event(&mut rx, remaining, cancel_rx, |ev| match ev {
+                    DlnaEvent::StreamConnected { ip } => ip_matches(ip),
+                    DlnaEvent::Description { ip } | DlnaEvent::SsdpMSearch { ip, .. } => {
+                        !target_ip.is_empty() && ip_matches(ip)
+                    }
+                    _ => false,
+                })
+                .await
+                .map_err(|_| ExecErr::Cancelled)?;
+
+                if let Some(matched) = ev {
+                    if !matches!(matched, DlnaEvent::StreamConnected { .. }) {
+                        let ev_name = match matched {
+                            DlnaEvent::Description { .. } => "dlna:description",
+                            DlnaEvent::SsdpMSearch { .. } => "ssdp:msearch",
+                            _ => "dlna",
+                        };
+                        self.set_step(
+                            "boot_wait",
+                            format!("NAS-D55HD のネットワーク応答を検知しました ({ev_name})"),
+                        );
+                        Self::sleep_cancellable(1000, cancel_rx)
+                            .await
+                            .map_err(|_| ExecErr::Cancelled)?;
+                    }
+                }
+            }
+        }
+
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(());
+        }
+
+        // Step 2 & 3: Open DLNA menu + Closed-loop server search with continuous Browse tracking
+        let open_seq: Vec<SequenceStep> = if cfg.sequences.open_dlna_menu.is_empty() {
+            vec![SequenceStep {
+                key: "home_network".to_string(),
+                delay_ms: 2500,
+            }]
+        } else {
+            cfg.sequences.open_dlna_menu
+        };
+
+        let mut track_rx = self.dlna_tx.subscribe();
+        let drain_seen_browse = |rx: &mut broadcast::Receiver<DlnaEvent>| -> bool {
+            let mut seen = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if is_direct_browse(&ev, "0") || is_direct_browse(&ev, "Live") {
+                            seen = true;
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            seen
+        };
+
+        self.set_step("open_dlna_menu", "「ホームネットワーク」画面を開いています...".to_string());
+        for item in &open_seq {
+            if *cancel_rx.borrow() {
+                return Err(ExecErr::Cancelled);
+            }
+            self.remo.send_key(&item.key).await.map_err(ExecErr::Failed)?;
+            if item.delay_ms > 0 {
+                Self::sleep_cancellable(item.delay_ms, cancel_rx)
+                    .await
+                    .map_err(|_| ExecErr::Cancelled)?;
+            }
+        }
+
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(());
+        }
+
+        let mut found_server = drain_seen_browse(&mut track_rx);
+        if found_server {
+            self.set_step(
+                "find_server",
+                "前回表示していた Netjuke-Bridge への自動接続を検知しました".to_string(),
+            );
+        }
+
+        for attempt in 1..=nj.max_server_search_tries {
+            if found_server {
+                break;
+            }
+            if *cancel_rx.borrow() {
+                return Err(ExecErr::Cancelled);
+            }
+            if self.audio.is_connected() {
+                self.finish_success(run_id).await;
+                return Ok(());
+            }
+
+            self.set_step(
+                "find_server",
+                format!(
+                    "Netjuke-Bridge サーバーを探索しています... ({attempt}/{})",
+                    nj.max_server_search_tries
+                ),
+            );
+
+            let mut wait_rx = self.dlna_tx.subscribe();
+            self.remo.send_key("enter").await.map_err(ExecErr::Failed)?;
+            let matched = Self::wait_event(&mut wait_rx, nj.browse_timeout_ms, cancel_rx, |ev| {
+                is_direct_browse(ev, "0") || is_direct_browse(ev, "Live")
+            })
+            .await
+            .map_err(|_| ExecErr::Cancelled)?;
+
+            if matched.is_some() || drain_seen_browse(&mut track_rx) {
+                found_server = true;
+                self.set_step(
+                    "find_server",
+                    "Netjuke-Bridge へのアクセスを検知しました".to_string(),
+                );
+                break;
+            }
+
+            if attempt < nj.max_server_search_tries {
+                self.remo.send_key("back").await.map_err(ExecErr::Failed)?;
+                Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
+                    .await
+                    .map_err(|_| ExecErr::Cancelled)?;
+                if drain_seen_browse(&mut track_rx) {
+                    found_server = true;
+                    self.set_step(
+                        "find_server",
+                        "Netjuke-Bridge へのアクセスを検知しました".to_string(),
+                    );
+                    break;
+                }
+                self.remo.send_key("down").await.map_err(ExecErr::Failed)?;
+                Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
+                    .await
+                    .map_err(|_| ExecErr::Cancelled)?;
+                if drain_seen_browse(&mut track_rx) {
+                    found_server = true;
+                    self.set_step(
+                        "find_server",
+                        "Netjuke-Bridge へのアクセスを検知しました".to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+
+        if !found_server {
+            return Err(ExecErr::Failed(format!(
+                "Netjuke-Bridge サーバーを見つけられませんでした（{}回試行）。ホームネットワーク画面が表示されているか確認してください。",
+                nj.max_server_search_tries
+            )));
+        }
+
+        // Step 4: Move cursor from "↑ ホームネットワークサーバ選択画面に戻る" to "PC Control"
+        Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
+            .await
+            .map_err(|_| ExecErr::Cancelled)?;
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(());
+        }
+
+        self.set_step("enter_live_folder", "「PC Control」フォルダを選択しています...".to_string());
+        self.remo.send_key("down").await.map_err(ExecErr::Failed)?;
+        Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
+            .await
+            .map_err(|_| ExecErr::Cancelled)?;
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(());
+        }
+
+        // Step 5: Start "Netjuke Live Stream" (wait for GET /stream/live.pcm)
+        self.set_step(
+            "start_stream",
+            "「Netjuke Live Stream」の再生を開始しています...".to_string(),
+        );
+        let play_key = if self.remo.has_key("play") { "play" } else { "enter" };
+        let mut stream_rx = self.dlna_tx.subscribe();
+        self.remo.send_key(play_key).await.map_err(ExecErr::Failed)?;
+        let stream_ev = Self::wait_event(&mut stream_rx, nj.stream_timeout_ms, cancel_rx, |ev| {
+            matches!(ev, DlnaEvent::StreamConnected { ip } if ip_matches(ip))
+        })
+        .await
+        .map_err(|_| ExecErr::Cancelled)?;
+
+        if stream_ev.is_none() && !self.audio.is_connected() {
+            return Err(ExecErr::Failed(
+                "NAS-D55HD からのストリーム接続を検知できませんでした（タイムアウト）".to_string(),
+            ));
+        }
+
+        self.finish_success(run_id).await;
+        Ok(())
+    }
+
+    async fn finish_success(&self, run_id: u64) {
+        self.set_step(
+            "start_playback",
+            "NAS-D55HD と接続しました。再生を開始します...".to_string(),
+        );
+        let pending = {
+            let mut g = self.inner.lock().unwrap();
+            if g.run_id != run_id {
+                return;
+            }
+            g.pending_play.take()
+        };
+        let had_pending = pending.is_some();
+        if let Some(po) = pending {
+            self.audio.start_from_options(po).await;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.run_id != run_id {
+            return;
+        }
+        g.state = "succeeded".to_string();
+        g.step = "succeeded".to_string();
+        g.message = if had_pending {
+            "接続・再生開始が完了しました".to_string()
+        } else {
+            "NAS-D55HD との接続が完了しました".to_string()
+        };
+        g.error = None;
+        g.finished_at = Some(now_ms());
+        g.cancel_tx = None;
+    }
+}
+
+enum ExecErr {
+    Cancelled,
+    Failed(String),
+}
