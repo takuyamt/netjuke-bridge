@@ -644,6 +644,10 @@ function renderNowPlaying(state, track, elapsedSec = 0) {
   const prog = document.getElementById('npProgress');
 
   pill.classList.remove('playing', 'paused', 'loading');
+  if (state !== 'paused') {
+    pauseSettleUntil = 0;
+    clearTimeout(pauseSettleTimer);
+  }
   if (state === 'playing') {
     pill.textContent = 'PLAYING';
     pill.classList.add('playing');
@@ -923,7 +927,7 @@ async function clearQueue() {
 
 async function ctrl(action) {
   statusSeq += 1;
-  pauseSettleUntil = action === 'pause' ? Date.now() + PAUSE_SETTLE_MS : 0;
+  if (action === 'pause') pauseSettleUntil = Date.now() + PAUSE_SETTLE_MS;
   if (currentStatus) {
     if (action === 'pause' && currentStatus.state === 'playing') {
       currentStatus.state = 'paused';

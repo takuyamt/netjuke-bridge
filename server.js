@@ -474,8 +474,8 @@ function applyVolumeS16BE(buf, vol) {
   return out;
 }
 
-// Max unsent bytes per client before writes are skipped (~0.2s of audio)
-const MAX_CLIENT_WRITABLE = CHUNK_BYTES * 4;
+// Max unsent bytes per client before writes are skipped (~0.2s of audio, independent of TICK_MS)
+const MAX_CLIENT_WRITABLE = Math.ceil((BYTE_RATE * 0.2) / CHUNK_BYTES) * CHUNK_BYTES;
 let lastBackpressureLogAt = 0;
 
 // Drift-corrected 50ms audio pacer
