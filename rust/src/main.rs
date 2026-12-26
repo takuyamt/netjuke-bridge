@@ -96,6 +96,7 @@ async fn main() {
         .route("/api/queue/clear", post(api_queue_clear))
         .route("/api/control", post(api_control))
         .route("/api/reindex", post(api_reindex))
+        .route("/api/shutdown", post(api_shutdown))
         // YouTube API
         .route("/api/youtube/play", post(api_youtube_play))
         .route("/api/youtube/queue", post(api_youtube_queue))
@@ -455,6 +456,50 @@ async fn api_control(
 async fn api_reindex(State(st): State<Arc<AppState>>) -> Json<Value> {
     index_all_nasnes(&st.catalog, &st.http_client);
     Json(json!({ "ok": true }))
+}
+
+fn is_loopback_addr(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| v4.is_loopback())
+                    .unwrap_or(false)
+        }
+    }
+}
+
+async fn api_shutdown(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<Arc<AppState>>,
+) -> (StatusCode, Json<Value>) {
+    if !is_loopback_addr(addr) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Forbidden: loopback only" })),
+        );
+    }
+    let xrw = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if xrw.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Forbidden: missing X-Requested-With header" })),
+        );
+    }
+    println!("[System] Shutdown requested from {addr}; stopping playback and exiting...");
+    st.audio.stop();
+    let _ = st.automation.cancel();
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        std::process::exit(0);
+    });
+    (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
