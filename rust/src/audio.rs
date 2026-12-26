@@ -15,7 +15,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::{AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH};
 use crate::nasne::{get_all_tracks, CatalogMap, Track};
-use crate::youtube::{resolve_direct_audio_stream, YOUTUBE_URL_PREFIX};
+use crate::youtube::{resolve_direct_audio_stream, YoutubeStreamCache, YOUTUBE_URL_PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
@@ -153,6 +153,7 @@ pub struct PlayerSnapshot {
 pub struct AudioEngine {
     cfg: Arc<AppConfig>,
     catalog: CatalogMap,
+    yt_stream_cache: Arc<YoutubeStreamCache>,
     inner: Mutex<PlayerInner>,
     buf_notify: Arc<Notify>,
     next_client_id: AtomicU64,
@@ -163,7 +164,11 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new(cfg: Arc<AppConfig>, catalog: CatalogMap) -> Arc<Self> {
+    pub fn new(
+        cfg: Arc<AppConfig>,
+        catalog: CatalogMap,
+        yt_stream_cache: Arc<YoutubeStreamCache>,
+    ) -> Arc<Self> {
         let silence_chunk = Bytes::from(vec![0u8; cfg.chunk_bytes]);
         let max_pcm_buffer = cfg.byte_rate * 2;
         let low_pcm_buffer = cfg.byte_rate / 2;
@@ -178,6 +183,7 @@ impl AudioEngine {
         let engine = Arc::new(Self {
             cfg,
             catalog,
+            yt_stream_cache,
             inner: Mutex::new(PlayerInner {
                 state: PlayerState::Stopped,
                 current_track: None,
@@ -318,6 +324,41 @@ impl AudioEngine {
             track.title, track.artist, track.format, track.url
         );
         self.spawn_ffmpeg_for_track(track, gen, true);
+        self.prefetch_next_youtube_in_queue();
+    }
+
+    pub fn prefetch_youtube_url(&self, page_url: String) {
+        if !self.yt_stream_cache.try_begin_prefetch(&page_url) {
+            return;
+        }
+        let cache = Arc::clone(&self.yt_stream_cache);
+        let ytdlp_path = self.cfg.ytdlp_path.clone();
+        tokio::spawn(async move {
+            match resolve_direct_audio_stream(&ytdlp_path, &page_url).await {
+                Ok(info) => {
+                    cache.put(&page_url, info);
+                    println!("[yt-dlp] Prefetched stream URL: {page_url}");
+                }
+                Err(err) => {
+                    eprintln!("[yt-dlp] Prefetch failed (will retry on play): {err}");
+                }
+            }
+            cache.end_prefetch(&page_url);
+        });
+    }
+
+    fn prefetch_next_youtube_in_queue(self: &Arc<Self>) {
+        let next_yt_url = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .queue
+                .front()
+                .and_then(|t| t.url.strip_prefix(YOUTUBE_URL_PREFIX))
+                .map(String::from)
+        };
+        if let Some(page_url) = next_yt_url {
+            self.prefetch_youtube_url(page_url);
+        }
     }
 
     pub async fn start_from_options(self: &Arc<Self>, opts: PlayOptions) {
@@ -464,6 +505,8 @@ impl AudioEngine {
         };
         if should_start {
             self.play_next().await;
+        } else {
+            self.prefetch_next_youtube_in_queue();
         }
         let guard = self.inner.lock().unwrap();
         guard.queue.len()
@@ -570,7 +613,7 @@ impl AudioEngine {
     }
 
     fn spawn_ffmpeg_for_track(self: &Arc<Self>, track: Track, gen: u64, low_latency: bool) {
-        self.spawn_ffmpeg_for_track_inner(track, gen, low_latency, true);
+        self.spawn_ffmpeg_for_track_inner(track, gen, low_latency, true, true);
     }
 
     fn spawn_ffmpeg_for_track_inner(
@@ -579,6 +622,7 @@ impl AudioEngine {
         gen: u64,
         low_latency: bool,
         allow_norm: bool,
+        allow_cache: bool,
     ) {
         let engine = Arc::clone(self);
         let yt_page_url = track.url.strip_prefix(YOUTUBE_URL_PREFIX).map(String::from);
@@ -596,16 +640,31 @@ impl AudioEngine {
         };
 
         let handle = tokio::spawn(async move {
+            let mut used_cache = false;
             let (input_url, headers) = if let Some(ref page_url) = yt_page_url {
-                match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
-                    Ok(info) => (info.url, info.headers),
-                    Err(err) => {
-                        eprintln!("[yt-dlp] {err}");
-                        let mut guard = engine.inner.lock().unwrap();
-                        if guard.generation == gen {
-                            guard.ffmpeg_ended = true;
+                let cached = if allow_cache {
+                    engine.yt_stream_cache.get(page_url)
+                } else {
+                    None
+                };
+                if let Some(info) = cached {
+                    used_cache = true;
+                    println!("[Perf] yt-dlp stream cache HIT");
+                    (info.url, info.headers)
+                } else {
+                    match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
+                        Ok(info) => {
+                            engine.yt_stream_cache.put(page_url, info.clone());
+                            (info.url, info.headers)
                         }
-                        return;
+                        Err(err) => {
+                            eprintln!("[yt-dlp] {err}");
+                            let mut guard = engine.inner.lock().unwrap();
+                            if guard.generation == gen {
+                                guard.ffmpeg_ended = true;
+                            }
+                            return;
+                        }
                     }
                 }
             } else {
@@ -741,10 +800,15 @@ impl AudioEngine {
                         .map(|t| t.id == track.id)
                         .unwrap_or(false);
                 if emitted_bytes == 0 && still_active {
-                    if !is_youtube && low_latency {
-                        Some((false, allow_norm, "low-latency probe"))
+                    if is_youtube && used_cache && allow_cache {
+                        if let Some(ref page_url) = yt_page_url {
+                            engine.yt_stream_cache.invalidate(page_url);
+                        }
+                        Some((low_latency, allow_norm, false, "cached YouTube URL expired"))
+                    } else if !is_youtube && low_latency {
+                        Some((false, allow_norm, allow_cache, "low-latency probe"))
                     } else if allow_norm && norm_mode != NormMode::Off {
-                        Some((false, false, "normalization filter"))
+                        Some((false, false, allow_cache, "normalization filter"))
                     } else {
                         guard.ffmpeg_ended = true;
                         None
@@ -755,11 +819,11 @@ impl AudioEngine {
                 }
             };
 
-            if let Some((next_low, next_norm, reason)) = retry_plan {
+            if let Some((next_low, next_norm, next_cache, reason)) = retry_plan {
                 eprintln!(
-                    "[ffmpeg] Returned 0 bytes during {reason} (exit {code}), retrying (low_latency={next_low}, norm={next_norm})..."
+                    "[ffmpeg] Returned 0 bytes during {reason} (exit {code}), retrying (low_latency={next_low}, norm={next_norm}, cache={next_cache})..."
                 );
-                engine.spawn_ffmpeg_for_track_inner(track, gen, next_low, next_norm);
+                engine.spawn_ffmpeg_for_track_inner(track, gen, next_low, next_norm, next_cache);
             }
         });
 
