@@ -145,6 +145,14 @@
   .state-pill.playing { background: var(--accent); color: #ffffff; }
   [data-theme="dark"] .state-pill.playing { color: #111827; }
   .state-pill.paused { background: var(--gold-soft); color: var(--gold); border: 1px solid var(--gold-border); }
+  .state-pill.loading { background: var(--gold-soft); color: var(--gold); border: 1px solid var(--gold-border); }
+  @keyframes nj-spin { to { transform: rotate(360deg); } }
+  .spinner {
+    display: inline-block; width: 12px; height: 12px;
+    border: 2px solid currentColor; border-right-color: transparent;
+    border-radius: 50%; animation: nj-spin 0.7s linear infinite;
+    vertical-align: -2px; margin-right: 4px;
+  }
 
   .track-sub { font-size: 0.86rem; color: var(--muted); margin-top: 3px; }
 
@@ -333,11 +341,17 @@
   }
   .bm-row {
     display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
-    border-bottom: 1px solid var(--border-subtle); cursor: pointer;
-    transition: background 0.1s;
+    border-bottom: 1px solid var(--border-subtle); border-left: 3px solid transparent;
+    cursor: pointer; transition: background 0.12s, opacity 0.12s, border-color 0.12s;
   }
   .bm-row:last-child { border-bottom: none; }
   .bm-row:hover { background: var(--accent-soft); }
+  .bm-row.loading {
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+    cursor: progress;
+  }
+  .bm-row.busy-dim { opacity: 0.55; cursor: wait; }
   .bm-title {
     font-weight: 700; font-size: 0.95rem; line-height: 1.4; color: var(--text);
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
@@ -624,7 +638,7 @@ function renderNowPlaying(state, track, elapsedSec = 0) {
   const pill = document.getElementById('npStatePill');
   const prog = document.getElementById('npProgress');
 
-  pill.classList.remove('playing', 'paused');
+  pill.classList.remove('playing', 'paused', 'loading');
   if (state === 'playing') {
     pill.textContent = 'PLAYING';
     pill.classList.add('playing');
@@ -684,7 +698,9 @@ async function pollStatus() {
     if (Date.now() >= powerOffBannerUntil) {
       updateAutoBanner(s.automation);
     }
-    renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
+    if (!ytLoadingPlayTitle) {
+      renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
+    }
     updateSaveCurrentYtButton(s.currentTrack);
     if (s.ytdlpAvailable === false && !ytUserMessageSet) {
       setYtStatus('※ yt-dlp が見つかりません（winget install yt-dlp.yt-dlp または yt-dlp.exe を配置してください）', '');
@@ -973,6 +989,9 @@ async function reindex() {
 
 let ytUserMessageSet = false;
 let ytBusy = false;
+let ytLoadingIdx = -1;
+let ytLoadingAction = '';
+let ytLoadingPlayTitle = '';
 let youtubeBookmarks = [];
 
 function switchSourceTab(tab) {
@@ -1003,6 +1022,24 @@ function setYtBusy(busy) {
     const el = document.getElementById(id);
     if (el) el.disabled = busy;
   });
+  if (!busy) {
+    ytLoadingIdx = -1;
+    ytLoadingAction = '';
+    ytLoadingPlayTitle = '';
+  }
+  renderYoutubeBookmarks(youtubeBookmarks);
+}
+
+function showNowPlayingLoading(title) {
+  const pill = document.getElementById('npStatePill');
+  pill.classList.remove('playing', 'paused');
+  pill.classList.add('loading');
+  pill.textContent = 'LOADING';
+  document.getElementById('npTitle').textContent = title;
+  document.getElementById('npSub').innerHTML = '<span class="spinner"></span>YouTube 音声を読み込み中...';
+  document.getElementById('npTime').textContent = '--:--';
+  const prog = document.getElementById('npProgress');
+  if (prog) prog.style.width = '0%';
 }
 
 function updateSaveCurrentYtButton(track) {
@@ -1023,23 +1060,34 @@ function renderYoutubeBookmarks(list) {
     listEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">ブックマークはまだありません。上の URL 欄から「★ 保存」で登録できます。</div>';
     return;
   }
-  listEl.innerHTML = youtubeBookmarks.map((bm, idx) => `
-    <div class="bm-row" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
-      <div class="bm-title">${esc(bm.title)}</div>
-      <div class="bm-footer">
-        <div class="bm-meta">
-          <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YOUTUBE'}</span>
-          <span class="bm-artist">${esc(bm.artist || 'YouTube')}</span>
-          ${bm.duration ? `<span class="dur">${esc(bm.duration)}</span>` : ''}
-        </div>
-        <div class="bm-actions">
-          <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeUrl(${idx})">▶ 再生</button>
-          <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})">+キュー</button>
-          <button class="btn-sm btn-danger-sm" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')">削除</button>
+  listEl.innerHTML = youtubeBookmarks.map((bm, idx) => {
+    const isRowLoading = ytBusy && ytLoadingIdx === idx;
+    const isDimmed = ytBusy && ytLoadingIdx !== idx;
+    const rowCls = isRowLoading ? 'bm-row loading' : (isDimmed ? 'bm-row busy-dim' : 'bm-row');
+    const playLabel = isRowLoading && ytLoadingAction === 'play'
+      ? '<span class="spinner"></span>読込中...'
+      : '▶ 再生';
+    const queueLabel = isRowLoading && ytLoadingAction === 'queue'
+      ? '<span class="spinner"></span>追加中...'
+      : '+キュー';
+    return `
+      <div class="${rowCls}" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
+        <div class="bm-title">${esc(bm.title)}</div>
+        <div class="bm-footer">
+          <div class="bm-meta">
+            <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YOUTUBE'}</span>
+            <span class="bm-artist">${esc(bm.artist || 'YouTube')}</span>
+            ${bm.duration ? `<span class="dur">${esc(bm.duration)}</span>` : ''}
+          </div>
+          <div class="bm-actions">
+            <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${playLabel}</button>
+            <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${queueLabel}</button>
+            <button class="btn-sm btn-danger-sm" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')" ${ytBusy ? 'disabled' : ''}>削除</button>
+          </div>
         </div>
       </div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
 }
 
 async function loadYoutubeBookmarks() {
@@ -1051,7 +1099,7 @@ async function loadYoutubeBookmarks() {
   } catch {}
 }
 
-async function playYoutube(overrideUrl = null) {
+async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
   if (ytBusy) return;
   const input = document.getElementById('ytUrlInput');
   const url = (overrideUrl !== null ? overrideUrl : (input ? input.value : '')).trim();
@@ -1062,7 +1110,12 @@ async function playYoutube(overrideUrl = null) {
   }
   const bootMode = getAutoBootAction();
   ytUserMessageSet = true;
+  ytLoadingIdx = bmIdx;
+  ytLoadingAction = 'play';
+  ytLoadingPlayTitle = displayTitle || 'YouTube';
+  statusSeq += 1;
   setYtBusy(true);
+  showNowPlayingLoading(ytLoadingPlayTitle);
   setYtStatus('YouTube 情報を解析しています...', '');
   try {
     const res = await api('/api/youtube/play', 'POST', {
@@ -1087,7 +1140,7 @@ async function playYoutube(overrideUrl = null) {
   }
 }
 
-async function queueYoutube(overrideUrl = null) {
+async function queueYoutube(overrideUrl = null, bmIdx = -1) {
   if (ytBusy) return;
   const input = document.getElementById('ytUrlInput');
   const url = (overrideUrl !== null ? overrideUrl : (input ? input.value : '')).trim();
@@ -1097,6 +1150,8 @@ async function queueYoutube(overrideUrl = null) {
     return;
   }
   ytUserMessageSet = true;
+  ytLoadingIdx = bmIdx;
+  ytLoadingAction = 'queue';
   setYtBusy(true);
   setYtStatus('YouTube 情報を解析してキューに追加しています...', '');
   try {
@@ -1178,12 +1233,12 @@ async function deleteYoutubeBookmark(id) {
 
 function playYoutubeUrl(idx) {
   const bm = youtubeBookmarks[idx];
-  if (bm) playYoutube(bm.url);
+  if (bm) playYoutube(bm.url, idx, bm.title || 'YouTube');
 }
 
 function queueYoutubeUrl(idx) {
   const bm = youtubeBookmarks[idx];
-  if (bm) queueYoutube(bm.url);
+  if (bm) queueYoutube(bm.url, idx);
 }
 
 const REMO_KEY_LABELS = [
