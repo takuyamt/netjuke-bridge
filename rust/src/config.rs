@@ -42,7 +42,10 @@ pub struct AppConfig {
     pub prefill_ms: u64,
     pub prefill_bytes: usize,
     pub ffmpeg_path: PathBuf,
+    pub ytdlp_path: PathBuf,
+    pub ytdlp_available: bool,
     pub remo_config_path: PathBuf,
+    pub youtube_bookmarks_path: PathBuf,
     pub disable_ssdp: bool,
 }
 
@@ -95,7 +98,9 @@ impl AppConfig {
 
         let local_ip = detect_local_ip();
         let ffmpeg_path = resolve_ffmpeg_path();
+        let (ytdlp_path, ytdlp_available) = resolve_ytdlp_path();
         let remo_config_path = resolve_remo_config_path();
+        let youtube_bookmarks_path = resolve_youtube_bookmarks_path();
         let disable_ssdp = std::env::var("DISABLE_SSDP")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -111,7 +116,10 @@ impl AppConfig {
             prefill_ms,
             prefill_bytes,
             ffmpeg_path,
+            ytdlp_path,
+            ytdlp_available,
             remo_config_path,
+            youtube_bookmarks_path,
             disable_ssdp,
         }
     }
@@ -203,6 +211,46 @@ fn resolve_ffmpeg_path() -> PathBuf {
     PathBuf::from("ffmpeg")
 }
 
+fn resolve_ytdlp_path() -> (PathBuf, bool) {
+    if let Ok(p) = std::env::var("YTDLP_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            let exists = pb.exists() || find_in_path(trimmed).is_some();
+            return (pb, exists);
+        }
+    }
+    let candidates = [
+        "./yt-dlp.exe",
+        "./yt-dlp",
+        "../yt-dlp.exe",
+        "../yt-dlp",
+    ];
+    for c in candidates {
+        let path = Path::new(c);
+        if path.exists() {
+            return (path.to_path_buf(), true);
+        }
+    }
+    for name in ["yt-dlp.exe", "yt-dlp"] {
+        if let Some(found) = find_in_path(name) {
+            return (found, true);
+        }
+    }
+    (PathBuf::from("yt-dlp"), false)
+}
+
+fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn resolve_remo_config_path() -> PathBuf {
     if let Ok(p) = std::env::var("REMO_CONFIG_PATH") {
         let trimmed = p.trim();
@@ -215,6 +263,24 @@ fn resolve_remo_config_path() -> PathBuf {
         return local.to_path_buf();
     }
     let parent = Path::new("../remo-config.json");
+    if parent.exists() {
+        return parent.to_path_buf();
+    }
+    local.to_path_buf()
+}
+
+fn resolve_youtube_bookmarks_path() -> PathBuf {
+    if let Ok(p) = std::env::var("YOUTUBE_BOOKMARKS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let local = Path::new("youtube-bookmarks.json");
+    if local.exists() {
+        return local.to_path_buf();
+    }
+    let parent = Path::new("../youtube-bookmarks.json");
     if parent.exists() {
         return parent.to_path_buf();
     }

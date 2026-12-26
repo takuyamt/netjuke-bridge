@@ -5,6 +5,7 @@ mod nasne;
 mod remo;
 mod ssdp;
 mod xml_util;
+mod youtube;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -12,11 +13,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ use crate::xml_util::{
     build_didl, device_desc_xml, extract_xml_tag, soap_envelope, xml_escape, CDS_SCPD_XML,
     CM_SCPD_XML,
 };
+use crate::youtube::YoutubeBookmarkStore;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../public/index.html");
 
@@ -45,6 +47,7 @@ struct AppState {
     audio: Arc<AudioEngine>,
     remo: Arc<RemoClient>,
     automation: Arc<AutomationRunner>,
+    yt_bookmarks: Arc<YoutubeBookmarkStore>,
     dlna_tx: broadcast::Sender<DlnaEvent>,
 }
 
@@ -68,6 +71,7 @@ async fn main() {
     let audio = AudioEngine::new(Arc::clone(&cfg), Arc::clone(&catalog));
     let remo = RemoClient::new(cfg.remo_config_path.clone(), http_client.clone());
     let automation = AutomationRunner::new(Arc::clone(&remo), dlna_tx.clone(), Arc::clone(&audio));
+    let yt_bookmarks = YoutubeBookmarkStore::new(cfg.youtube_bookmarks_path.clone());
 
     let state = Arc::new(AppState {
         cfg: Arc::clone(&cfg),
@@ -76,6 +80,7 @@ async fn main() {
         audio,
         remo,
         automation,
+        yt_bookmarks,
         dlna_tx: dlna_tx.clone(),
     });
 
@@ -91,6 +96,11 @@ async fn main() {
         .route("/api/queue/clear", post(api_queue_clear))
         .route("/api/control", post(api_control))
         .route("/api/reindex", post(api_reindex))
+        // YouTube API
+        .route("/api/youtube/play", post(api_youtube_play))
+        .route("/api/youtube/queue", post(api_youtube_queue))
+        .route("/api/youtube/bookmarks", get(api_youtube_bookmarks_get).post(api_youtube_bookmarks_add))
+        .route("/api/youtube/bookmarks/:id", delete(api_youtube_bookmarks_delete))
         // Automation & Remo API
         .route("/api/automation/status", get(api_automation_status))
         .route("/api/automation/start", post(api_automation_start))
@@ -119,14 +129,16 @@ async fn main() {
     );
     println!("Web UI: http://localhost:{}/", cfg.http_port);
     println!(
-        "[Audio] MODE={}, SAMPLE_RATE={}, TICK_MS={}, CHUNK_BYTES={}, PREFILL_MS={} ({}B), FFMPEG={}",
+        "[Audio] MODE={}, SAMPLE_RATE={}, TICK_MS={}, CHUNK_BYTES={}, PREFILL_MS={} ({}B), FFMPEG={}, YTDLP={} (available={})",
         cfg.stream_mode.as_str(),
         cfg.sample_rate,
         cfg.tick_ms,
         cfg.chunk_bytes,
         cfg.prefill_ms,
         cfg.prefill_bytes,
-        cfg.ffmpeg_path.display()
+        cfg.ffmpeg_path.display(),
+        cfg.ytdlp_path.display(),
+        cfg.ytdlp_available
     );
 
     spawn_ssdp(Arc::clone(&cfg), dlna_tx);
@@ -192,6 +204,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "automation": st.automation.get_status(),
         "remoReady": st.remo.is_ready(false),
         "remoConfigured": st.remo.is_configured(),
+        "ytdlpAvailable": st.cfg.ytdlp_available,
         "lastStreamClientIp": snap.last_stream_client_ip,
         "nasnes": nasnes,
     }))
@@ -408,6 +421,7 @@ async fn api_control(
                     queue_ids: None,
                     shuffle: true,
                     nasne: body.nasne,
+                    direct_tracks: None,
                 })
                 .await;
         }
@@ -425,6 +439,156 @@ async fn api_control(
 async fn api_reindex(State(st): State<Arc<AppState>>) -> Json<Value> {
     index_all_nasnes(&st.catalog, &st.http_client);
     Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YoutubePlayBody {
+    url: Option<String>,
+    #[serde(default)]
+    auto_boot: bool,
+    #[serde(default)]
+    skip_power_on: bool,
+}
+
+async fn api_youtube_play(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<YoutubePlayBody>,
+) -> (StatusCode, Json<Value>) {
+    let raw_url = body.url.as_deref().unwrap_or("");
+    let tracks = match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, raw_url).await {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+
+    let count = tracks.len();
+    let first = tracks[0].clone();
+
+    if body.auto_boot && !st.audio.is_connected() {
+        let auto_res = st.automation.start(AutomationStartOptions {
+            skip_power_on: body.skip_power_on,
+            direct_tracks: Some(tracks),
+            ..Default::default()
+        });
+        let ok = auto_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        return (
+            if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST },
+            Json(json!({
+                "ok": ok,
+                "autoBoot": true,
+                "count": count,
+                "currentTrack": first,
+                "automation": auto_res,
+                "error": auto_res.get("error").cloned().unwrap_or(Value::Null),
+            })),
+        );
+    }
+
+    st.audio
+        .start_from_options(crate::audio::PlayOptions {
+            track_id: None,
+            queue_ids: None,
+            shuffle: false,
+            nasne: None,
+            direct_tracks: Some(tracks),
+        })
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "count": count, "currentTrack": first })),
+    )
+}
+
+#[derive(Deserialize)]
+struct YoutubeQueueBody {
+    url: Option<String>,
+}
+
+async fn api_youtube_queue(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<YoutubeQueueBody>,
+) -> (StatusCode, Json<Value>) {
+    let raw_url = body.url.as_deref().unwrap_or("");
+    let tracks = match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, raw_url).await {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+
+    let added = tracks.len();
+    let first = tracks[0].clone();
+    let queue_count = st.audio.add_tracks_to_queue(tracks).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "added": added,
+            "firstTrack": first,
+            "queueCount": queue_count,
+        })),
+    )
+}
+
+async fn api_youtube_bookmarks_get(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "bookmarks": st.yt_bookmarks.list() }))
+}
+
+#[derive(Deserialize)]
+struct YoutubeBookmarkAddBody {
+    url: Option<String>,
+    title: Option<String>,
+}
+
+async fn api_youtube_bookmarks_add(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<YoutubeBookmarkAddBody>,
+) -> (StatusCode, Json<Value>) {
+    let raw_url = body.url.as_deref().unwrap_or("");
+    let valid_url = match youtube::validate_youtube_url(raw_url) {
+        Ok(u) => u,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    };
+
+    let custom_title = body.title.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let tracks = match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, &valid_url).await {
+        Ok(t) => t,
+        Err(err) => {
+            if custom_title.is_some() {
+                Vec::new()
+            } else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })));
+            }
+        }
+    };
+
+    let bm = youtube::make_bookmark_from_tracks(valid_url, custom_title, &tracks);
+    match st.yt_bookmarks.add(bm) {
+        Ok((bookmark, bookmarks)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "bookmark": bookmark, "bookmarks": bookmarks })),
+        ),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+    }
+}
+
+async fn api_youtube_bookmarks_delete(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    match st.yt_bookmarks.remove(&id) {
+        Ok(bookmarks) => (StatusCode::OK, Json(json!({ "ok": true, "bookmarks": bookmarks }))),
+        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+    }
 }
 
 async fn api_automation_status(State(st): State<Arc<AppState>>) -> Json<Value> {

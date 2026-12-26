@@ -15,6 +15,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::{AppConfig, DlnaStreamMode, CHANNELS, LIVE_CONTENT_LENGTH};
 use crate::nasne::{get_all_tracks, CatalogMap, Track};
+use crate::youtube::{resolve_direct_audio_stream, YOUTUBE_URL_PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
@@ -46,6 +47,7 @@ pub struct PlayOptions {
     pub queue_ids: Option<Vec<String>>,
     pub shuffle: bool,
     pub nasne: Option<String>,
+    pub direct_tracks: Option<Vec<Track>>,
 }
 
 struct LiveClient {
@@ -240,6 +242,17 @@ impl AudioEngine {
     }
 
     pub async fn start_from_options(self: &Arc<Self>, opts: PlayOptions) {
+        if let Some(mut direct) = opts.direct_tracks {
+            if !direct.is_empty() {
+                let first = direct.remove(0);
+                {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.queue = direct.into();
+                }
+                self.play_track(first, true);
+                return;
+            }
+        }
         if let Some(track_id) = opts.track_id {
             let all = get_all_tracks(&self.catalog, None).await;
             let Some(found) = all.iter().find(|t| t.id == track_id).cloned() else {
@@ -353,9 +366,18 @@ impl AudioEngine {
     }
 
     pub async fn add_queue(self: &Arc<Self>, track: Track) -> usize {
+        self.add_tracks_to_queue(vec![track]).await
+    }
+
+    pub async fn add_tracks_to_queue(self: &Arc<Self>, tracks: Vec<Track>) -> usize {
+        if tracks.is_empty() {
+            return self.inner.lock().unwrap().queue.len();
+        }
         let should_start = {
             let mut guard = self.inner.lock().unwrap();
-            guard.queue.push_back(track);
+            for t in tracks {
+                guard.queue.push_back(t);
+            }
             guard.state == PlayerState::Stopped
         };
         if should_start {
@@ -370,50 +392,104 @@ impl AudioEngine {
         guard.queue.clear();
     }
 
-    fn build_ffmpeg_args(&self, url: &str, low_latency: bool) -> Vec<String> {
-        let mut args = Vec::new();
-        if low_latency {
+    fn build_ffmpeg_args(
+        &self,
+        input: &str,
+        low_latency: bool,
+        is_youtube: bool,
+        http_headers: &[(String, String)],
+    ) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        if is_youtube {
             args.extend([
-                "-loglevel",
-                "error",
-                "-probesize",
-                "262144",
-                "-analyzeduration",
-                "500000",
-                "-fflags",
-                "+nobuffer",
-                "-flags",
-                "low_delay",
-                "-threads",
-                "1",
+                "-loglevel".to_string(),
+                "error".to_string(),
+                "-reconnect".to_string(),
+                "1".to_string(),
+                "-reconnect_streamed".to_string(),
+                "1".to_string(),
+                "-reconnect_delay_max".to_string(),
+                "5".to_string(),
+                "-threads".to_string(),
+                "1".to_string(),
+            ]);
+            if !http_headers.is_empty() {
+                let mut hdr = String::new();
+                for (k, v) in http_headers {
+                    hdr.push_str(k);
+                    hdr.push_str(": ");
+                    hdr.push_str(v);
+                    hdr.push_str("\r\n");
+                }
+                args.push("-headers".to_string());
+                args.push(hdr);
+            }
+        } else if low_latency {
+            args.extend([
+                "-loglevel".to_string(),
+                "error".to_string(),
+                "-probesize".to_string(),
+                "262144".to_string(),
+                "-analyzeduration".to_string(),
+                "500000".to_string(),
+                "-fflags".to_string(),
+                "+nobuffer".to_string(),
+                "-flags".to_string(),
+                "low_delay".to_string(),
+                "-threads".to_string(),
+                "1".to_string(),
             ]);
         } else {
-            args.extend(["-loglevel", "error"]);
+            args.extend(["-loglevel".to_string(), "error".to_string()]);
         }
         args.extend([
-            "-i",
-            url,
-            "-vn",
-            "-f",
-            "s16be",
-            "-ar",
+            "-i".to_string(),
+            input.to_string(),
+            "-vn".to_string(),
+            "-f".to_string(),
+            "s16be".to_string(),
+            "-ar".to_string(),
+            self.cfg.sample_rate.to_string(),
+            "-ac".to_string(),
+            CHANNELS.to_string(),
+            "pipe:1".to_string(),
         ]);
-        let sr = self.cfg.sample_rate.to_string();
-        let ch = CHANNELS.to_string();
-        let mut owned: Vec<String> = args.into_iter().map(String::from).collect();
-        owned.push(sr);
-        owned.push("-ac".to_string());
-        owned.push(ch);
-        owned.push("pipe:1".to_string());
-        owned
+        args
     }
 
     fn spawn_ffmpeg_for_track(self: &Arc<Self>, track: Track, gen: u64, low_latency: bool) {
         let engine = Arc::clone(self);
-        let args = self.build_ffmpeg_args(&track.url, low_latency);
+        let yt_page_url = track.url.strip_prefix(YOUTUBE_URL_PREFIX).map(String::from);
+        let is_youtube = yt_page_url.is_some();
         let ffmpeg_path = self.cfg.ffmpeg_path.clone();
+        let ytdlp_path = self.cfg.ytdlp_path.clone();
 
         let handle = tokio::spawn(async move {
+            let (input_url, headers) = if let Some(ref page_url) = yt_page_url {
+                match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
+                    Ok(info) => (info.url, info.headers),
+                    Err(err) => {
+                        eprintln!("[yt-dlp] {err}");
+                        let mut guard = engine.inner.lock().unwrap();
+                        if guard.generation == gen {
+                            guard.ffmpeg_ended = true;
+                        }
+                        return;
+                    }
+                }
+            } else {
+                (track.url.clone(), Vec::new())
+            };
+
+            {
+                let guard = engine.inner.lock().unwrap();
+                if guard.generation != gen {
+                    return;
+                }
+            }
+
+            let args = engine.build_ffmpeg_args(&input_url, low_latency, is_youtube, &headers);
+
             let mut child = match Command::new(&ffmpeg_path)
                 .args(&args)
                 .stdin(Stdio::null())
@@ -520,7 +596,8 @@ impl AudioEngine {
                 if guard.generation != gen {
                     return;
                 }
-                if low_latency
+                if !is_youtube
+                    && low_latency
                     && emitted_bytes == 0
                     && guard.state != PlayerState::Stopped
                     && guard

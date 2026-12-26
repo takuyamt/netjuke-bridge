@@ -283,6 +283,73 @@
   .key-badge.ok { border-color: var(--accent2); color: var(--accent2-text); background: var(--accent2-soft); font-weight: 600; }
   .modal-msg { font-size: 0.83rem; color: var(--accent); margin-top: 8px; min-height: 1.2em; font-weight: 600; }
 
+  .yt-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .yt-title-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .yt-title-row input { font-size: 0.85rem; padding: 7px 10px; }
+  .yt-tag {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 0.72rem; font-weight: 800; letter-spacing: 0.04em;
+    padding: 4px 8px; border-radius: 5px;
+    background: var(--danger-soft); color: var(--danger-text); border: 1px solid var(--danger);
+    white-space: nowrap;
+  }
+  .yt-status { font-size: 0.8rem; color: var(--muted); margin-top: 8px; min-height: 1.1em; }
+  .yt-status.error { color: var(--danger-text); font-weight: 600; }
+  .yt-status.ok { color: var(--accent2-text); font-weight: 600; }
+
+  .source-tabs {
+    display: flex; gap: 6px; margin-bottom: 12px;
+    border-bottom: 1px solid var(--border); padding-bottom: 8px;
+  }
+  .source-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 16px; border-radius: 8px; font-weight: 700; font-size: 0.9rem;
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    cursor: pointer; transition: all 0.15s;
+  }
+  .source-tab:hover { color: var(--text); border-color: var(--accent); }
+  .source-tab.active {
+    background: var(--accent); color: #ffffff; border-color: var(--accent);
+  }
+  .tab-count {
+    font-size: 0.72rem; padding: 1px 6px; border-radius: 999px;
+    background: rgba(255,255,255,0.2); font-weight: 700;
+  }
+  .source-tab:not(.active) .tab-count {
+    background: var(--panel2); color: var(--muted);
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .bm-header {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    margin: 14px 0 8px 0; font-size: 0.86rem; font-weight: 700; color: var(--text);
+  }
+  .bm-row {
+    display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+    border-bottom: 1px solid var(--border-subtle); cursor: pointer;
+    transition: background 0.1s;
+  }
+  .bm-row:last-child { border-bottom: none; }
+  .bm-row:hover { background: var(--accent-soft); }
+  .bm-title {
+    font-weight: 700; font-size: 0.95rem; line-height: 1.4; color: var(--text);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word;
+  }
+  .bm-footer {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+  .bm-meta {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    font-size: 0.8rem; color: var(--muted); min-width: 0;
+  }
+  .bm-artist {
+    max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .bm-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+  .btn-danger-sm { color: var(--danger-text); border-color: var(--danger); background: var(--danger-soft); }
+  .btn-danger-sm:hover { opacity: 0.88; }
+
   @media (max-width: 640px) {
     .now-playing { position: static; }
     .vol-wrap { width: 100%; margin-left: 0; margin-top: 4px; justify-content: flex-end; }
@@ -368,6 +435,12 @@
     </div>
   </div>
 
+  <div class="source-tabs" role="tablist">
+    <button id="tabBtnNasne" class="source-tab active" role="tab" onclick="switchSourceTab('nasne')">💿 nasne ライブラリ</button>
+    <button id="tabBtnYoutube" class="source-tab" role="tab" onclick="switchSourceTab('youtube')">▶ YouTube <span id="ytBmCount" class="tab-count">0</span></button>
+  </div>
+
+  <div id="tabPanelNasne" class="tab-panel active">
   <div class="card">
     <div class="search-bar">
       <select id="nasneSelect" onchange="onNasneChange()">
@@ -397,6 +470,29 @@
       <button id="prevPageBtn" class="btn-sm" onclick="changePage(-1)">← 前へ</button>
       <span id="pageInfo" style="font-size:0.85rem;color:var(--muted);align-self:center;font-weight:600;"></span>
       <button id="nextPageBtn" class="btn-sm" onclick="changePage(1)">次へ →</button>
+    </div>
+  </div>
+  </div>
+
+  <div id="tabPanelYoutube" class="tab-panel">
+    <div class="card">
+      <div class="yt-bar">
+        <span class="yt-tag">▶ YouTube</span>
+        <input id="ytUrlInput" type="text" placeholder="YouTube の動画・プレイリスト URL を貼り付け (youtube.com / youtu.be)..." onkeydown="if(event.key==='Enter') playYoutube()" />
+        <button id="ytPlayBtn" class="primary" onclick="playYoutube()">▶ 再生</button>
+        <button id="ytQueueBtn" onclick="queueYoutube()">+キュー</button>
+        <button id="ytBookmarkBtn" onclick="addYoutubeBookmark()">★ 保存</button>
+      </div>
+      <div class="yt-title-row">
+        <input id="ytTitleInput" type="text" placeholder="ブックマーク名（空欄なら YouTube から自動取得）" />
+      </div>
+      <div id="ytStatus" class="yt-status"></div>
+
+      <div class="bm-header">
+        <span>★ ブックマーク</span>
+        <button id="ytSaveCurrentBtn" class="btn-sm" style="display:none;" onclick="bookmarkCurrentYoutube()">★ 再生中の YouTube を保存</button>
+      </div>
+      <div id="ytBookmarkList" class="track-list"></div>
     </div>
   </div>
 </div>
@@ -569,6 +665,10 @@ async function pollStatus() {
 
     updateAutoBanner(s.automation);
     renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
+    updateSaveCurrentYtButton(s.currentTrack);
+    if (s.ytdlpAvailable === false && !ytUserMessageSet) {
+      setYtStatus('※ yt-dlp が見つかりません（winget install yt-dlp.yt-dlp または yt-dlp.exe を配置してください）', '');
+    }
 
     document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
     document.getElementById('volVal').textContent = `${s.volume}%`;
@@ -825,6 +925,221 @@ async function reindex() {
   pollStatus();
 }
 
+let ytUserMessageSet = false;
+let ytBusy = false;
+let youtubeBookmarks = [];
+
+function switchSourceTab(tab) {
+  const isYt = tab === 'youtube';
+  document.getElementById('tabBtnNasne')?.classList.toggle('active', !isYt);
+  document.getElementById('tabBtnYoutube')?.classList.toggle('active', isYt);
+  document.getElementById('tabPanelNasne')?.classList.toggle('active', !isYt);
+  document.getElementById('tabPanelYoutube')?.classList.toggle('active', isYt);
+  localStorage.setItem('netjuke_source_tab', isYt ? 'youtube' : 'nasne');
+  if (isYt) loadYoutubeBookmarks();
+}
+
+function initSourceTab() {
+  const saved = localStorage.getItem('netjuke_source_tab');
+  switchSourceTab(saved === 'youtube' ? 'youtube' : 'nasne');
+}
+
+function setYtStatus(text, kind = '') {
+  const el = document.getElementById('ytStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = kind ? `yt-status ${kind}` : 'yt-status';
+}
+
+function setYtBusy(busy) {
+  ytBusy = busy;
+  ['ytPlayBtn', 'ytQueueBtn', 'ytBookmarkBtn', 'ytSaveCurrentBtn'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = busy;
+  });
+}
+
+function updateSaveCurrentYtButton(track) {
+  const btn = document.getElementById('ytSaveCurrentBtn');
+  if (!btn) return;
+  const isYt = Boolean(track && track.format === 'YOUTUBE' && typeof track.url === 'string' && track.url.startsWith('yt:'));
+  btn.style.display = isYt ? 'inline-block' : 'none';
+}
+
+function renderYoutubeBookmarks(list) {
+  youtubeBookmarks = Array.isArray(list) ? list : [];
+  const countEl = document.getElementById('ytBmCount');
+  if (countEl) countEl.textContent = String(youtubeBookmarks.length);
+
+  const listEl = document.getElementById('ytBookmarkList');
+  if (!listEl) return;
+  if (youtubeBookmarks.length === 0) {
+    listEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">ブックマークはまだありません。上の URL 欄から「★ 保存」で登録できます。</div>';
+    return;
+  }
+  listEl.innerHTML = youtubeBookmarks.map((bm, idx) => `
+    <div class="bm-row" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
+      <div class="bm-title">${esc(bm.title)}</div>
+      <div class="bm-footer">
+        <div class="bm-meta">
+          <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YOUTUBE'}</span>
+          <span class="bm-artist">${esc(bm.artist || 'YouTube')}</span>
+          ${bm.duration ? `<span class="dur">${esc(bm.duration)}</span>` : ''}
+        </div>
+        <div class="bm-actions">
+          <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeUrl(${idx})">▶ 再生</button>
+          <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})">+キュー</button>
+          <button class="btn-sm btn-danger-sm" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')">削除</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadYoutubeBookmarks() {
+  try {
+    const data = await api('/api/youtube/bookmarks');
+    if (data && Array.isArray(data.bookmarks)) {
+      renderYoutubeBookmarks(data.bookmarks);
+    }
+  } catch {}
+}
+
+async function playYoutube(overrideUrl = null) {
+  if (ytBusy) return;
+  const input = document.getElementById('ytUrlInput');
+  const url = (overrideUrl !== null ? overrideUrl : (input ? input.value : '')).trim();
+  if (!url) {
+    ytUserMessageSet = true;
+    setYtStatus('YouTube の URL を入力してください', 'error');
+    return;
+  }
+  const bootMode = getAutoBootAction();
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  setYtStatus('YouTube 情報を解析しています...', '');
+  try {
+    const res = await api('/api/youtube/play', 'POST', {
+      url,
+      autoBoot: Boolean(bootMode),
+      skipPowerOn: bootMode === 'dlna_only',
+    });
+    if (res.ok) {
+      const title = res.currentTrack ? res.currentTrack.title : 'YouTube';
+      const extra = res.count > 1 ? `（他 ${res.count - 1} 曲をキューへ追加）` : '';
+      const prefix = res.autoBoot ? '自動起動を開始: ' : '再生開始: ';
+      setYtStatus(`${prefix}${title}${extra}`, 'ok');
+      if (overrideUrl === null && input) input.value = '';
+    } else {
+      setYtStatus(res.error || 'YouTube 再生に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+    pollStatus();
+  }
+}
+
+async function queueYoutube(overrideUrl = null) {
+  if (ytBusy) return;
+  const input = document.getElementById('ytUrlInput');
+  const url = (overrideUrl !== null ? overrideUrl : (input ? input.value : '')).trim();
+  if (!url) {
+    ytUserMessageSet = true;
+    setYtStatus('YouTube の URL を入力してください', 'error');
+    return;
+  }
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  setYtStatus('YouTube 情報を解析してキューに追加しています...', '');
+  try {
+    const res = await api('/api/youtube/queue', 'POST', { url });
+    if (res.ok) {
+      const title = res.firstTrack ? res.firstTrack.title : 'YouTube';
+      const msg = res.added > 1
+        ? `キューに ${res.added} 曲追加しました（先頭: ${title}）`
+        : `キューに追加しました: ${title}`;
+      setYtStatus(msg, 'ok');
+      if (overrideUrl === null && input) input.value = '';
+    } else {
+      setYtStatus(res.error || 'キュー追加に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+    pollStatus();
+  }
+}
+
+async function addYoutubeBookmark(overrideUrl = null, overrideTitle = null) {
+  if (ytBusy) return;
+  const urlInput = document.getElementById('ytUrlInput');
+  const titleInput = document.getElementById('ytTitleInput');
+  const url = (overrideUrl !== null ? overrideUrl : (urlInput ? urlInput.value : '')).trim();
+  const title = (overrideTitle !== null ? overrideTitle : (titleInput ? titleInput.value : '')).trim();
+  if (!url) {
+    ytUserMessageSet = true;
+    setYtStatus('ブックマークする YouTube の URL を入力してください', 'error');
+    return;
+  }
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  setYtStatus('ブックマークを保存しています...', '');
+  try {
+    const res = await api('/api/youtube/bookmarks', 'POST', { url, title });
+    if (res.ok) {
+      renderYoutubeBookmarks(res.bookmarks);
+      setYtStatus(`ブックマークに保存しました: ${res.bookmark.title}`, 'ok');
+      if (overrideUrl === null && urlInput) urlInput.value = '';
+      if (overrideTitle === null && titleInput) titleInput.value = '';
+    } else {
+      setYtStatus(res.error || 'ブックマーク保存に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+  }
+}
+
+async function bookmarkCurrentYoutube() {
+  const t = currentStatus && currentStatus.currentTrack;
+  if (!t || typeof t.url !== 'string' || !t.url.startsWith('yt:')) return;
+  const pageUrl = t.url.slice(3);
+  await addYoutubeBookmark(pageUrl, t.title || '');
+}
+
+async function deleteYoutubeBookmark(id) {
+  if (ytBusy) return;
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  try {
+    const res = await api(`/api/youtube/bookmarks/${encodeURIComponent(id)}`, 'DELETE');
+    if (res.ok) {
+      renderYoutubeBookmarks(res.bookmarks);
+      setYtStatus('ブックマークを削除しました', '');
+    } else {
+      setYtStatus(res.error || '削除に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+  }
+}
+
+function playYoutubeUrl(idx) {
+  const bm = youtubeBookmarks[idx];
+  if (bm) playYoutube(bm.url);
+}
+
+function queueYoutubeUrl(idx) {
+  const bm = youtubeBookmarks[idx];
+  if (bm) queueYoutube(bm.url);
+}
+
 const REMO_KEY_LABELS = [
   { key: 'power', label: '電源 (power)', required: true },
   { key: 'home_network', label: 'ホームネットワーク (home_network)', required: true },
@@ -1035,6 +1350,8 @@ async function testRemoKey(key) {
 }
 
 initAutoBootPref();
+initSourceTab();
+loadYoutubeBookmarks();
 pollStatus();
 setInterval(pollStatus, 1500);
 </script>
