@@ -473,12 +473,23 @@ fn is_loopback_addr(addr: SocketAddr) -> bool {
 
 async fn api_shutdown(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(st): State<Arc<AppState>>,
 ) -> (StatusCode, Json<Value>) {
     if !is_loopback_addr(addr) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "ok": false, "error": "Forbidden: loopback only" })),
+        );
+    }
+    let xrw = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if xrw.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Forbidden: missing X-Requested-With header" })),
         );
     }
     println!("[System] Shutdown requested from {addr}; stopping playback and exiting...");

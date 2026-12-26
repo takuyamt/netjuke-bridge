@@ -10,7 +10,7 @@ Set-Location $root
 
 Write-Host "[restart] Requesting graceful shutdown via loopback API..."
 try {
-    $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" -TimeoutSec 3
+    $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" -Headers @{ 'X-Requested-With' = 'local' } -TimeoutSec 3
 } catch {
     Write-Host "[restart] Shutdown API not reachable (already stopped or legacy binary)."
 }
@@ -22,12 +22,25 @@ for ($i = 0; $i -lt 25; $i++) {
     Start-Sleep -Milliseconds 200
 }
 
-# Stop scheduled task wrapper if still running
+# Wait up to 3 seconds for the scheduled task wrapper to exit naturally
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($task -and $task.State -eq 'Running') {
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 200
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if (-not $task -or $task.State -ne 'Running') { break }
+    }
+}
+
+# Stop scheduled task wrapper if still running
+if ($task -and $task.State -eq 'Running') {
     Write-Host "[restart] Stopping scheduled task '$TaskName'..."
-    Stop-ScheduledTask -TaskName $TaskName
-    Start-Sleep -Milliseconds 500
+    try {
+        Stop-ScheduledTask -TaskName $TaskName
+        Start-Sleep -Milliseconds 500
+    } catch {
+        Write-Warning "Failed to stop scheduled task '$TaskName': $($_.Exception.Message)"
+    }
 }
 
 # Check if a process is still stuck (e.g. legacy Session 0 binary without /api/shutdown)
@@ -39,6 +52,10 @@ if ($remaining) {
 }
 
 if ($Build) {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if ((Test-Path $cargoBin) -and (-not ($env:Path -split ';' | Where-Object { $_ -eq $cargoBin }))) {
+        $env:Path = "$cargoBin;$env:Path"
+    }
     Write-Host "[restart] Building release binary..."
     $cargoToml = Join-Path $root 'rust\Cargo.toml'
     & cargo build --release --manifest-path $cargoToml
