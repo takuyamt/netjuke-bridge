@@ -433,8 +433,8 @@
       <button onclick="shufflePlay()">🎲 おまかせ再生</button>
       <div class="vol-wrap">
         <span>🔊</span>
-        <input id="volSlider" type="range" min="0" max="100" value="85" oninput="setVol(this.value)" />
-        <span id="volVal">85%</span>
+        <input id="volSlider" type="range" min="0" max="100" value="100" oninput="setVol(this.value)" />
+        <span id="volVal" style="min-width:92px;text-align:right;font-variant-numeric:tabular-nums;">100% (0.0dB)</span>
       </div>
     </div>
     <div class="queue-bar">
@@ -691,7 +691,7 @@ async function pollStatus() {
     }
 
     document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
-    document.getElementById('volVal').textContent = `${s.volume}%`;
+    document.getElementById('volVal').textContent = fmtVolLabel(s.volume);
     if (document.activeElement !== document.getElementById('volSlider')) {
       document.getElementById('volSlider').value = s.volume;
     }
@@ -951,9 +951,17 @@ async function setNormMode(mode) {
   }
 }
 
+function fmtVolLabel(v) {
+  const pct = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  if (pct <= 0) return '0% (MUTE)';
+  if (pct >= 100) return '100% (0.0dB)';
+  const db = -48.0 * (1 - pct / 100);
+  return `${pct}% (${db.toFixed(1)}dB)`;
+}
+
 let volTimer = null;
 function setVol(v) {
-  document.getElementById('volVal').textContent = `${v}%`;
+  document.getElementById('volVal').textContent = fmtVolLabel(v);
   clearTimeout(volTimer);
   volTimer = setTimeout(() => api('/api/control', 'POST', { action: 'volume', volume: Number(v) }), 60);
 }
