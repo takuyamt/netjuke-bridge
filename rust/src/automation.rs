@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::audio::{AudioEngine, PlayOptions};
+use crate::nasne::Track;
 use crate::remo::{RemoClient, SequenceStep};
 use crate::ssdp::DlnaEvent;
 
@@ -18,6 +19,8 @@ pub struct AutomationStartOptions {
     #[serde(default)]
     pub shuffle: bool,
     pub nasne: Option<String>,
+    #[serde(default)]
+    pub direct_tracks: Option<Vec<Track>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,7 +70,9 @@ fn now_ms() -> u64 {
 }
 
 fn has_playback_payload(opts: &AutomationStartOptions) -> bool {
-    opts.track_id.is_some() || opts.shuffle
+    opts.track_id.is_some()
+        || opts.shuffle
+        || opts.direct_tracks.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
 }
 
 impl AutomationRunner {
@@ -108,9 +113,18 @@ impl AutomationRunner {
             started_at: g.started_at,
             finished_at: g.finished_at,
             pending_play: g.pending_play.as_ref().map(|p| PendingPlayStatus {
-                track_id: p.track_id.clone(),
+                track_id: p.track_id.clone().or_else(|| {
+                    p.direct_tracks
+                        .as_ref()
+                        .and_then(|v| v.first())
+                        .map(|t| t.id.clone())
+                }),
                 shuffle: p.shuffle,
-                queue_count: p.queue_ids.as_ref().map(|v| v.len()).unwrap_or(0),
+                queue_count: p
+                    .direct_tracks
+                    .as_ref()
+                    .map(|v| v.len().saturating_sub(1))
+                    .unwrap_or_else(|| p.queue_ids.as_ref().map(|v| v.len()).unwrap_or(0)),
             }),
         }
     }
@@ -167,6 +181,7 @@ impl AutomationRunner {
                 queue_ids: options.queue_ids.clone(),
                 shuffle: options.shuffle,
                 nasne: options.nasne.clone(),
+                direct_tracks: options.direct_tracks.clone(),
             })
         } else {
             None

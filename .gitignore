@@ -4,4 +4,5 @@ node_modules/
 .DS_Store
 Thumbs.db
 remo-config.json
+youtube-bookmarks.json
 rust/target/
