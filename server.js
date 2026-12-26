@@ -474,6 +474,10 @@ function applyVolumeS16BE(buf, vol) {
   return out;
 }
 
+// Max unsent bytes per client before writes are skipped (~0.2s of audio)
+const MAX_CLIENT_WRITABLE = CHUNK_BYTES * 4;
+let lastBackpressureLogAt = 0;
+
 // Drift-corrected 50ms audio pacer
 let nextTickAt = Date.now() + TICK_MS;
 function audioTick() {
@@ -522,6 +526,15 @@ function audioTick() {
         continue;
       }
       if (remaining < outChunk.length) toSend = outChunk.subarray(0, remaining);
+    }
+    // Backpressure: skip writes while the client's unsent buffer is over the limit
+    if (client.res.writableLength > MAX_CLIENT_WRITABLE) {
+      client.skippedTicks = (client.skippedTicks || 0) + 1;
+      if (now - lastBackpressureLogAt > 5000) {
+        lastBackpressureLogAt = now;
+        console.warn(`[Backpressure] skipping write to ${client.ip} (writableLength=${client.res.writableLength}B, skipped=${client.skippedTicks})`);
+      }
+      continue;
     }
     client.res.write(toSend);
     client.bytesSent += toSend.length;

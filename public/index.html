@@ -634,6 +634,11 @@ async function api(path, method='GET', body=null) {
 
 let statusSeq = 0;
 
+// Device-side buffer (1-3s) keeps playing after pause; show PAUSING… meanwhile
+const PAUSE_SETTLE_MS = 3000;
+let pauseSettleUntil = 0;
+let pauseSettleTimer = null;
+
 function renderNowPlaying(state, track, elapsedSec = 0) {
   const pill = document.getElementById('npStatePill');
   const prog = document.getElementById('npProgress');
@@ -643,8 +648,19 @@ function renderNowPlaying(state, track, elapsedSec = 0) {
     pill.textContent = 'PLAYING';
     pill.classList.add('playing');
   } else if (state === 'paused') {
-    pill.textContent = 'PAUSED';
-    pill.classList.add('paused');
+    if (Date.now() < pauseSettleUntil) {
+      pill.textContent = 'PAUSING…';
+      pill.classList.add('loading');
+      clearTimeout(pauseSettleTimer);
+      pauseSettleTimer = setTimeout(() => {
+        if (currentStatus && currentStatus.state === 'paused') {
+          renderNowPlaying('paused', currentStatus.currentTrack, currentStatus.elapsedSec || 0);
+        }
+      }, pauseSettleUntil - Date.now() + 20);
+    } else {
+      pill.textContent = 'PAUSED';
+      pill.classList.add('paused');
+    }
   } else {
     pill.textContent = 'STOPPED';
   }
@@ -907,6 +923,7 @@ async function clearQueue() {
 
 async function ctrl(action) {
   statusSeq += 1;
+  pauseSettleUntil = action === 'pause' ? Date.now() + PAUSE_SETTLE_MS : 0;
   if (currentStatus) {
     if (action === 'pause' && currentStatus.state === 'playing') {
       currentStatus.state = 'paused';
