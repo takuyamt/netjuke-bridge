@@ -657,7 +657,7 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
     loadSettleUntil = 0;
     clearTimeout(loadSettleTimer);
   }
-  const showLoading = state === 'playing' && (buffering || (Date.now() < loadSettleUntil && elapsedSec < 1));
+  const showLoading = state === 'playing' && (buffering || Date.now() < loadSettleUntil);
   if (showLoading) {
     pill.textContent = 'LOADING…';
     pill.classList.add('loading');
@@ -691,13 +691,23 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   } else {
     pill.textContent = 'STOPPED';
   }
+  if (!showLoading && ytSettlingIdx >= 0) {
+    ytSettlingIdx = -1;
+    renderYoutubeBookmarks(youtubeBookmarks);
+  }
 
+  const npSub = document.getElementById('npSub');
   if (track) {
     document.getElementById('npTitle').textContent = track.title;
     if (showLoading) {
-      document.getElementById('npSub').innerHTML = `<span class="spinner"></span>${esc(track.format === 'YOUTUBE' ? 'YouTube 音声を読み込み中...' : '音声を読み込み中...')}`;
+      const loadingMsg = track.format === 'YOUTUBE' ? 'YouTube 音声を読み込み中...' : '音声を読み込み中...';
+      if (npSub.dataset.loadingMsg !== loadingMsg) {
+        npSub.dataset.loadingMsg = loadingMsg;
+        npSub.innerHTML = `<span class="spinner"></span>${esc(loadingMsg)}`;
+      }
     } else {
-      document.getElementById('npSub').textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
+      delete npSub.dataset.loadingMsg;
+      npSub.textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
     }
     document.getElementById('npTime').textContent = showLoading ? '--:--' : `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
     const totalSec = parseDurSec(track.duration);
@@ -705,7 +715,8 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
     prog.style.width = `${pct}%`;
   } else {
     document.getElementById('npTitle').textContent = '停止中';
-    document.getElementById('npSub').textContent = '下のリストから曲を選んで再生してください';
+    delete npSub.dataset.loadingMsg;
+    npSub.textContent = '下のリストから曲を選んで再生してください';
     document.getElementById('npTime').textContent = '00:00';
     prog.style.width = '0%';
   }
@@ -1038,6 +1049,7 @@ async function reindex() {
 let ytUserMessageSet = false;
 let ytBusy = false;
 let ytLoadingIdx = -1;
+let ytSettlingIdx = -1;
 let ytLoadingAction = '';
 let ytLoadingPlayTitle = '';
 let youtubeBookmarks = [];
@@ -1082,9 +1094,14 @@ function showNowPlayingLoading(title) {
   const pill = document.getElementById('npStatePill');
   pill.classList.remove('playing', 'paused');
   pill.classList.add('loading');
-  pill.textContent = 'LOADING';
+  pill.textContent = 'LOADING…';
   document.getElementById('npTitle').textContent = title;
-  document.getElementById('npSub').innerHTML = '<span class="spinner"></span>YouTube 音声を読み込み中...';
+  const npSub = document.getElementById('npSub');
+  const loadingMsg = 'YouTube 音声を読み込み中...';
+  if (npSub.dataset.loadingMsg !== loadingMsg) {
+    npSub.dataset.loadingMsg = loadingMsg;
+    npSub.innerHTML = `<span class="spinner"></span>${esc(loadingMsg)}`;
+  }
   document.getElementById('npTime').textContent = '--:--';
   const prog = document.getElementById('npProgress');
   if (prog) prog.style.width = '0%';
@@ -1109,13 +1126,15 @@ function renderYoutubeBookmarks(list) {
     return;
   }
   listEl.innerHTML = youtubeBookmarks.map((bm, idx) => {
-    const isRowLoading = ytBusy && ytLoadingIdx === idx;
-    const isDimmed = ytBusy && ytLoadingIdx !== idx;
+    const isApiLoading = ytBusy && ytLoadingIdx === idx;
+    const isSettling = ytSettlingIdx === idx;
+    const isRowLoading = isApiLoading || isSettling;
+    const isDimmed = ytBusy && ytLoadingIdx !== idx && !(ytLoadingAction === 'play' && ytLoadingIdx >= 0);
     const rowCls = isRowLoading ? 'bm-row loading' : (isDimmed ? 'bm-row busy-dim' : 'bm-row');
-    const playLabel = isRowLoading && ytLoadingAction === 'play'
+    const playLabel = (isApiLoading && ytLoadingAction === 'play') || isSettling
       ? '<span class="spinner"></span>読込中...'
       : '▶ 再生';
-    const queueLabel = isRowLoading && ytLoadingAction === 'queue'
+    const queueLabel = isApiLoading && ytLoadingAction === 'queue'
       ? '<span class="spinner"></span>追加中...'
       : '+キュー';
     return `
@@ -1158,6 +1177,7 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
   }
   const bootMode = getAutoBootAction();
   ytUserMessageSet = true;
+  ytSettlingIdx = -1;
   ytLoadingIdx = bmIdx;
   ytLoadingAction = 'play';
   ytLoadingPlayTitle = displayTitle || 'YouTube';
@@ -1178,6 +1198,7 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
       setYtStatus(`${prefix}${title}${extra}`, 'ok');
       if (!res.autoBoot) {
         loadSettleUntil = Date.now() + LOAD_SETTLE_MS;
+        if (bmIdx >= 0) ytSettlingIdx = bmIdx;
       }
       if (overrideUrl === null && input) input.value = '';
     } else {
