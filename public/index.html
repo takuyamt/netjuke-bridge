@@ -657,8 +657,17 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
     loadSettleUntil = 0;
     clearTimeout(loadSettleTimer);
   }
-  const showLoading = state === 'playing' && (buffering || Date.now() < loadSettleUntil);
-  if (showLoading) {
+  const autoRunning = Boolean(currentStatus && currentStatus.automation && currentStatus.automation.state === 'running');
+  if (ytAutoBootPending && !autoRunning) {
+    ytAutoBootPending = false;
+    ytAutoBootTitle = '';
+  }
+  const showAutoBootLoading = ytAutoBootPending && autoRunning && state !== 'playing';
+  const showLoading = showAutoBootLoading || (state === 'playing' && (buffering || Date.now() < loadSettleUntil));
+  if (showAutoBootLoading) {
+    pill.textContent = 'BOOTING…';
+    pill.classList.add('loading');
+  } else if (showLoading) {
     pill.textContent = 'LOADING…';
     pill.classList.add('loading');
     if (!buffering && Date.now() < loadSettleUntil) {
@@ -697,7 +706,16 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   }
 
   const npSub = document.getElementById('npSub');
-  if (track) {
+  if (showAutoBootLoading) {
+    document.getElementById('npTitle').textContent = ytAutoBootTitle || 'YouTube';
+    const bootMsg = (currentStatus && currentStatus.automation && currentStatus.automation.message) || 'NAS-D55HD を起動しています...';
+    if (npSub.dataset.loadingMsg !== bootMsg) {
+      npSub.dataset.loadingMsg = bootMsg;
+      npSub.innerHTML = `<span class="spinner"></span>${esc(bootMsg)}`;
+    }
+    document.getElementById('npTime').textContent = '--:--';
+    prog.style.width = '0%';
+  } else if (track) {
     document.getElementById('npTitle').textContent = track.title;
     if (showLoading) {
       const loadingMsg = track.format === 'YOUTUBE' ? 'YouTube 音声を読み込み中...' : '音声を読み込み中...';
@@ -1050,6 +1068,8 @@ let ytUserMessageSet = false;
 let ytBusy = false;
 let ytLoadingIdx = -1;
 let ytSettlingIdx = -1;
+let ytAutoBootPending = false;
+let ytAutoBootTitle = '';
 let ytLoadingAction = '';
 let ytLoadingPlayTitle = '';
 let youtubeBookmarks = [];
@@ -1196,7 +1216,13 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
       const extra = res.count > 1 ? `（他 ${res.count - 1} 曲をキューへ追加）` : '';
       const prefix = res.autoBoot ? '自動起動を開始: ' : '再生開始: ';
       setYtStatus(`${prefix}${title}${extra}`, 'ok');
-      if (!res.autoBoot) {
+      if (res.autoBoot) {
+        ytAutoBootPending = true;
+        ytAutoBootTitle = title;
+        if (bmIdx >= 0) ytSettlingIdx = bmIdx;
+      } else {
+        ytAutoBootPending = false;
+        ytAutoBootTitle = '';
         loadSettleUntil = Date.now() + LOAD_SETTLE_MS;
         if (bmIdx >= 0) ytSettlingIdx = bmIdx;
       }
