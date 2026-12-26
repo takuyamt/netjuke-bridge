@@ -138,6 +138,7 @@ struct PlayerInner {
 
 pub struct PlayerSnapshot {
     pub state: PlayerState,
+    pub buffering: bool,
     pub current_track: Option<Track>,
     pub elapsed_sec: u64,
     pub volume_pct: u32,
@@ -234,6 +235,7 @@ impl AudioEngine {
         let guard = self.inner.lock().unwrap();
         PlayerSnapshot {
             state: guard.state,
+            buffering: guard.state == PlayerState::Playing && !guard.first_pcm_logged,
             current_track: guard.current_track.clone(),
             elapsed_sec: guard.elapsed_bytes / (self.cfg.byte_rate as u64),
             volume_pct: guard.volume_pct.round() as u32,

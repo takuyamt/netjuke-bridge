@@ -184,15 +184,17 @@ async fn log_non_api_requests(req: Request, next: Next) -> Response {
     resp
 }
 
-async fn get_index() -> Html<String> {
+async fn get_index() -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     for candidate in ["public/index.html", "../public/index.html"] {
         if Path::new(candidate).exists() {
             if let Ok(content) = tokio::fs::read_to_string(candidate).await {
-                return Html(content);
+                return (headers, Html(content));
             }
         }
     }
-    Html(EMBEDDED_INDEX_HTML.to_string())
+    (headers, Html(EMBEDDED_INDEX_HTML.to_string()))
 }
 
 async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -206,6 +208,7 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "sampleRate": st.cfg.sample_rate,
         "connectedClients": snap.connected_clients,
         "state": snap.state.as_str(),
+        "buffering": snap.buffering,
         "currentTrack": snap.current_track,
         "elapsedSec": snap.elapsed_sec,
         "volume": snap.volume_pct,

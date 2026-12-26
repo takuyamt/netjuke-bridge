@@ -639,7 +639,12 @@ const PAUSE_SETTLE_MS = 3000;
 let pauseSettleUntil = 0;
 let pauseSettleTimer = null;
 
-function renderNowPlaying(state, track, elapsedSec = 0) {
+// Keep LOADING… visible while server buffers first PCM or right after YouTube play
+const LOAD_SETTLE_MS = 1800;
+let loadSettleUntil = 0;
+let loadSettleTimer = null;
+
+function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   const pill = document.getElementById('npStatePill');
   const prog = document.getElementById('npProgress');
 
@@ -648,9 +653,27 @@ function renderNowPlaying(state, track, elapsedSec = 0) {
     pauseSettleUntil = 0;
     clearTimeout(pauseSettleTimer);
   }
-  if (state === 'playing') {
+  if (state !== 'playing') {
+    loadSettleUntil = 0;
+    clearTimeout(loadSettleTimer);
+  }
+  const showLoading = state === 'playing' && (buffering || (Date.now() < loadSettleUntil && elapsedSec < 1));
+  if (showLoading) {
+    pill.textContent = 'LOADING…';
+    pill.classList.add('loading');
+    if (!buffering && Date.now() < loadSettleUntil) {
+      clearTimeout(loadSettleTimer);
+      loadSettleTimer = setTimeout(() => {
+        if (currentStatus && currentStatus.state === 'playing') {
+          renderNowPlaying('playing', currentStatus.currentTrack, currentStatus.elapsedSec || 0, Boolean(currentStatus.buffering));
+        }
+      }, Math.max(20, loadSettleUntil - Date.now() + 20));
+    }
+  } else if (state === 'playing') {
     pill.textContent = 'PLAYING';
     pill.classList.add('playing');
+    loadSettleUntil = 0;
+    clearTimeout(loadSettleTimer);
   } else if (state === 'paused') {
     if (Date.now() < pauseSettleUntil) {
       pill.textContent = 'PAUSING…';
@@ -671,8 +694,12 @@ function renderNowPlaying(state, track, elapsedSec = 0) {
 
   if (track) {
     document.getElementById('npTitle').textContent = track.title;
-    document.getElementById('npSub').textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
-    document.getElementById('npTime').textContent = `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
+    if (showLoading) {
+      document.getElementById('npSub').innerHTML = `<span class="spinner"></span>${esc(track.format === 'YOUTUBE' ? 'YouTube 音声を読み込み中...' : '音声を読み込み中...')}`;
+    } else {
+      document.getElementById('npSub').textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
+    }
+    document.getElementById('npTime').textContent = showLoading ? '--:--' : `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
     const totalSec = parseDurSec(track.duration);
     const pct = totalSec > 0 ? Math.min(100, Math.max(0, (elapsedSec / totalSec) * 100)) : 0;
     prog.style.width = `${pct}%`;
@@ -719,7 +746,7 @@ async function pollStatus() {
       updateAutoBanner(s.automation);
     }
     if (!ytLoadingPlayTitle) {
-      renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
+      renderNowPlaying(s.state, s.currentTrack, s.elapsedSec, Boolean(s.buffering));
     }
     updateSaveCurrentYtButton(s.currentTrack);
     if (s.ytdlpAvailable === false && !ytUserMessageSet) {
@@ -1149,6 +1176,9 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
       const extra = res.count > 1 ? `（他 ${res.count - 1} 曲をキューへ追加）` : '';
       const prefix = res.autoBoot ? '自動起動を開始: ' : '再生開始: ';
       setYtStatus(`${prefix}${title}${extra}`, 'ok');
+      if (!res.autoBoot) {
+        loadSettleUntil = Date.now() + LOAD_SETTLE_MS;
+      }
       if (overrideUrl === null && input) input.value = '';
     } else {
       setYtStatus(res.error || 'YouTube 再生に失敗しました', 'error');
