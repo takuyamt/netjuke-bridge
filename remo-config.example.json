@@ -23,7 +23,8 @@
     "keyIntervalMs": 700,
     "maxServerSearchTries": 6,
     "browseTimeoutMs": 3000,
-    "streamTimeoutMs": 10000
+    "streamTimeoutMs": 10000,
+    "serverSearchDirection": "up"
   },
   "sequences": {
     "openDlnaMenu": [

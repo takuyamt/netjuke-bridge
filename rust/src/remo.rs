@@ -88,6 +88,8 @@ pub struct NetjukeConfig {
     pub browse_timeout_ms: u64,
     #[serde(default = "default_stream_timeout")]
     pub stream_timeout_ms: u64,
+    #[serde(default = "default_search_direction")]
+    pub server_search_direction: String,
 }
 
 fn default_boot_wait() -> u64 { 15000 }
@@ -96,6 +98,7 @@ fn default_key_interval() -> u64 { 700 }
 fn default_max_search() -> usize { 10 }
 fn default_browse_timeout() -> u64 { 5000 }
 fn default_stream_timeout() -> u64 { 10000 }
+fn default_search_direction() -> String { "up".to_string() }
 
 impl Default for NetjukeConfig {
     fn default() -> Self {
@@ -107,6 +110,7 @@ impl Default for NetjukeConfig {
             max_server_search_tries: default_max_search(),
             browse_timeout_ms: default_browse_timeout(),
             stream_timeout_ms: default_stream_timeout(),
+            server_search_direction: default_search_direction(),
         }
     }
 }
@@ -329,6 +333,9 @@ impl RemoClient {
                 out.push(k.to_string());
             }
         }
+        if cfg.netjuke.server_search_direction != "down" && seen.insert("up".to_string()) {
+            out.push("up".to_string());
+        }
         out
     }
 
@@ -453,6 +460,12 @@ impl RemoClient {
             }
             if let Some(n) = nj.get("streamTimeoutMs").and_then(|v| v.as_f64()).filter(|n| n.is_finite() && *n >= 0.0) {
                 cfg.netjuke.stream_timeout_ms = n.round() as u64;
+            }
+            if let Some(dir) = nj.get("serverSearchDirection").and_then(|v| v.as_str()) {
+                let d = dir.trim().to_ascii_lowercase();
+                if d == "up" || d == "down" {
+                    cfg.netjuke.server_search_direction = d;
+                }
             }
         }
         if let Some(seq) = obj.get("sequences").and_then(|v| v.as_object()) {

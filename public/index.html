@@ -563,6 +563,13 @@
       <label for="keyIntervalMs">キー送信間隔（ms）</label>
       <input id="keyIntervalMs" type="number" min="200" max="3000" step="100" value="700" />
     </div>
+    <div class="form-row">
+      <label for="serverSearchDir">サーバー探索方向</label>
+      <select id="serverSearchDir">
+        <option value="up">逆順（下から・upキー優先）</option>
+        <option value="down">通常（上から・downキー）</option>
+      </select>
+    </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
       <button class="btn-sm primary" onclick="saveRemoConfig()">設定を保存</button>
     </div>
@@ -1520,6 +1527,8 @@ function renderRemoConfig(cfg) {
   document.getElementById('netjukeIp').value = (cfg.netjuke && cfg.netjuke.ip) || '';
   document.getElementById('bootWaitSec').value = Math.round(((cfg.netjuke && cfg.netjuke.bootWaitMs) || 15000) / 1000);
   document.getElementById('keyIntervalMs').value = (cfg.netjuke && cfg.netjuke.keyIntervalMs) || 700;
+  const dirEl = document.getElementById('serverSearchDir');
+  if (dirEl) dirEl.value = (cfg.netjuke && cfg.netjuke.serverSearchDirection) || 'up';
   const openSeq = cfg.sequences && Array.isArray(cfg.sequences.openDlnaMenu) && cfg.sequences.openDlnaMenu.length > 0 ? cfg.sequences.openDlnaMenu : [{ key: 'home_network', delayMs: 2500 }];
   lastOpenDlnaMenu = openSeq;
   document.getElementById('homeWaitMs').value = openSeq[openSeq.length - 1].delayMs || 2500;
@@ -1551,6 +1560,7 @@ async function saveRemoConfig() {
       ip: document.getElementById('netjukeIp').value.trim(),
       bootWaitMs: bootWaitSec * 1000,
       keyIntervalMs,
+      serverSearchDirection: (document.getElementById('serverSearchDir') && document.getElementById('serverSearchDir').value) || 'up',
     },
     sequences: {
       openDlnaMenu: lastOpenDlnaMenu.map((s, idx) => idx === lastOpenDlnaMenu.length - 1 ? { ...s, delayMs: homeWaitMs } : s),
