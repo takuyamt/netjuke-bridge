@@ -433,20 +433,26 @@ impl AutomationRunner {
         };
 
         let mut track_rx = self.dlna_tx.subscribe();
-        let drain_seen_browse = |rx: &mut broadcast::Receiver<DlnaEvent>| -> bool {
-            let mut seen = false;
+        let drain_dlna_signals = |rx: &mut broadcast::Receiver<DlnaEvent>| -> (bool, bool) {
+            let mut seen_browse = false;
+            let mut seen_desc = false;
             loop {
                 match rx.try_recv() {
                     Ok(ev) => {
                         if is_direct_browse(&ev, "0") || is_direct_browse(&ev, "Live") {
-                            seen = true;
+                            seen_browse = true;
+                        } else if matches!(&ev, DlnaEvent::Description { ip } if ip_matches(ip)) {
+                            seen_desc = true;
                         }
                     }
                     Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
             }
-            seen
+            (seen_browse, seen_desc)
+        };
+        let drain_seen_browse = |rx: &mut broadcast::Receiver<DlnaEvent>| -> bool {
+            drain_dlna_signals(rx).0
         };
 
         self.set_step(run_id, "open_dlna_menu", "「ホームネットワーク」画面を開いています...".to_string());
@@ -464,13 +470,87 @@ impl AutomationRunner {
             return Ok(());
         }
 
-        let mut found_server = drain_seen_browse(&mut track_rx);
+        // Wait until NAS-D55HD actually fetches /description.xml (server list load) or Browse
+        // so we don't send `up`/`enter` before the server list appears on screen.
+        let (mut found_server, mut seen_desc) = drain_dlna_signals(&mut track_rx);
+        if !found_server && !seen_desc {
+            self.set_step(
+                run_id,
+                "open_dlna_menu",
+                "サーバー一覧の読み込み完了を待機しています...".to_string(),
+            );
+            let mut list_rx = self.dlna_tx.subscribe();
+            let ev = Self::wait_event(&mut list_rx, 6000, cancel_rx, |ev| {
+                is_direct_browse(ev, "0")
+                    || is_direct_browse(ev, "Live")
+                    || matches!(ev, DlnaEvent::Description { ip } if ip_matches(ip))
+                    || matches!(ev, DlnaEvent::StreamConnected { ip } if ip_matches(ip))
+            })
+            .await
+            .map_err(|_| ExecErr::Cancelled)?;
+
+            if self.audio.is_connected() {
+                self.finish_success(run_id).await;
+                return Ok(());
+            }
+
+            let (b2, d2) = drain_dlna_signals(&mut track_rx);
+            if b2 || matches!(ev.as_ref(), Some(e) if is_direct_browse(e, "0") || is_direct_browse(e, "Live")) {
+                found_server = true;
+            }
+            if d2 || matches!(ev.as_ref(), Some(DlnaEvent::Description { .. })) {
+                seen_desc = true;
+            }
+        }
+
+        // Give NAS-D55HD a short moment to finish rendering the server list after /description.xml
+        if !found_server && seen_desc {
+            Self::sleep_cancellable(1500, cancel_rx)
+                .await
+                .map_err(|_| ExecErr::Cancelled)?;
+            if drain_seen_browse(&mut track_rx) {
+                found_server = true;
+            }
+        }
+
         if found_server {
             self.set_step(
                 run_id,
                 "find_server",
                 "前回表示していた Netjuke-Bridge への自動接続を検知しました".to_string(),
             );
+        }
+
+        let reverse_search = nj.server_search_direction != "down";
+        let move_key = if reverse_search { "up" } else { "down" };
+        let dir_label = if reverse_search { "逆順" } else { "通常" };
+
+        // In reverse mode, press `up` once from the top item to wrap around to the bottom (where Netjuke-Bridge typically appears)
+        if !found_server && reverse_search {
+            if *cancel_rx.borrow() {
+                return Err(ExecErr::Cancelled);
+            }
+            if self.audio.is_connected() {
+                self.finish_success(run_id).await;
+                return Ok(());
+            }
+            self.set_step(
+                run_id,
+                "find_server",
+                "サーバー一覧の末尾へ移動しています（逆順探索）...".to_string(),
+            );
+            self.send_key_checked("up", cancel_rx).await?;
+            Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
+                .await
+                .map_err(|_| ExecErr::Cancelled)?;
+            if drain_seen_browse(&mut track_rx) {
+                found_server = true;
+                self.set_step(
+                    run_id,
+                    "find_server",
+                    "Netjuke-Bridge へのアクセスを検知しました".to_string(),
+                );
+            }
         }
 
         for attempt in 1..=nj.max_server_search_tries {
@@ -489,7 +569,7 @@ impl AutomationRunner {
                 run_id,
                 "find_server",
                 format!(
-                    "Netjuke-Bridge サーバーを探索しています... ({attempt}/{})",
+                    "Netjuke-Bridge サーバーを探索しています... ({dir_label} {attempt}/{})",
                     nj.max_server_search_tries
                 ),
             );
@@ -526,7 +606,7 @@ impl AutomationRunner {
                     );
                     break;
                 }
-                self.send_key_checked("down", cancel_rx).await?;
+                self.send_key_checked(move_key, cancel_rx).await?;
                 Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                     .await
                     .map_err(|_| ExecErr::Cancelled)?;
