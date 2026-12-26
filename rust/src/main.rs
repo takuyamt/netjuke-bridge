@@ -36,7 +36,7 @@ use crate::xml_util::{
     build_didl, device_desc_xml, extract_xml_tag, soap_envelope, xml_escape, CDS_SCPD_XML,
     CM_SCPD_XML,
 };
-use crate::youtube::YoutubeBookmarkStore;
+use crate::youtube::{YoutubeBookmarkStore, YoutubeStreamCache};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../public/index.html");
 
@@ -48,6 +48,7 @@ struct AppState {
     remo: Arc<RemoClient>,
     automation: Arc<AutomationRunner>,
     yt_bookmarks: Arc<YoutubeBookmarkStore>,
+    yt_stream_cache: Arc<YoutubeStreamCache>,
     dlna_tx: broadcast::Sender<DlnaEvent>,
 }
 
@@ -68,7 +69,12 @@ async fn main() {
     let http_client = reqwest::Client::new();
     let catalog = create_catalog();
     let (dlna_tx, _) = broadcast::channel::<DlnaEvent>(256);
-    let audio = AudioEngine::new(Arc::clone(&cfg), Arc::clone(&catalog));
+    let yt_stream_cache = YoutubeStreamCache::new();
+    let audio = AudioEngine::new(
+        Arc::clone(&cfg),
+        Arc::clone(&catalog),
+        Arc::clone(&yt_stream_cache),
+    );
     let remo = RemoClient::new(cfg.remo_config_path.clone(), http_client.clone());
     let automation = AutomationRunner::new(Arc::clone(&remo), dlna_tx.clone(), Arc::clone(&audio));
     let yt_bookmarks = YoutubeBookmarkStore::new(cfg.youtube_bookmarks_path.clone());
@@ -81,6 +87,7 @@ async fn main() {
         remo,
         automation,
         yt_bookmarks,
+        yt_stream_cache,
         dlna_tx: dlna_tx.clone(),
     });
 
@@ -517,13 +524,52 @@ async fn api_youtube_play(
     Json(body): Json<YoutubePlayBody>,
 ) -> (StatusCode, Json<Value>) {
     let raw_url = body.url.as_deref().unwrap_or("");
-    let tracks = match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, raw_url).await {
-        Ok(t) => t,
+    let valid_url = match youtube::validate_youtube_url(raw_url) {
+        Ok(u) => u,
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": err })),
             );
+        }
+    };
+
+    // Fast path 1: Single-video bookmark already has metadata -> skip first yt-dlp invocation
+    let req_key = youtube::stream_cache_key(&valid_url);
+    let matched_single_bm = if !youtube::is_playlist_url(&valid_url) {
+        st.yt_bookmarks
+            .list()
+            .into_iter()
+            .find(|bm| bm.item_count <= 1 && youtube::stream_cache_key(&bm.url) == req_key)
+    } else {
+        None
+    };
+
+    let tracks = if let Some(bm) = matched_single_bm {
+        vec![youtube::track_from_bookmark(&bm)]
+    } else if !youtube::is_playlist_url(&valid_url) {
+        // Fast path 2: Single video URL -> resolve metadata + direct stream URL in ONE yt-dlp call
+        match youtube::resolve_single_youtube_video(&st.cfg.ytdlp_path, &valid_url).await {
+            Ok((track, direct_info)) => {
+                st.yt_stream_cache.put(&valid_url, direct_info);
+                vec![track]
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
+        }
+    } else {
+        match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, &valid_url).await {
+            Ok(t) => t,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
         }
     };
 
@@ -576,13 +622,37 @@ async fn api_youtube_queue(
     Json(body): Json<YoutubeQueueBody>,
 ) -> (StatusCode, Json<Value>) {
     let raw_url = body.url.as_deref().unwrap_or("");
-    let tracks = match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, raw_url).await {
-        Ok(t) => t,
+    let valid_url = match youtube::validate_youtube_url(raw_url) {
+        Ok(u) => u,
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": err })),
             );
+        }
+    };
+
+    let req_key = youtube::stream_cache_key(&valid_url);
+    let matched_single_bm = if !youtube::is_playlist_url(&valid_url) {
+        st.yt_bookmarks
+            .list()
+            .into_iter()
+            .find(|bm| bm.item_count <= 1 && youtube::stream_cache_key(&bm.url) == req_key)
+    } else {
+        None
+    };
+
+    let tracks = if let Some(bm) = matched_single_bm {
+        vec![youtube::track_from_bookmark(&bm)]
+    } else {
+        match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, &valid_url).await {
+            Ok(t) => t,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
         }
     };
 

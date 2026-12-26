@@ -1,8 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +14,145 @@ use crate::nasne::Track;
 pub const YOUTUBE_URL_PREFIX: &str = "yt:";
 const MAX_PLAYLIST_ITEMS: usize = 50;
 const RESOLVE_TIMEOUT_SECS: u64 = 25;
+const STREAM_CACHE_TTL_SECS: u64 = 3600; // 1 hour (YouTube signed URLs typically last ~6h)
+const STREAM_CACHE_MAX_ENTRIES: usize = 100;
+
+pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be" {
+        let seg = parsed.path_segments()?.next()?.trim();
+        if !seg.is_empty() {
+            return Some(seg.to_string());
+        }
+        return None;
+    }
+    if host == "youtube.com" || host.ends_with(".youtube.com") {
+        for (k, v) in parsed.query_pairs() {
+            if k == "v" && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 2 && matches!(segs[0], "shorts" | "live" | "embed") {
+            return Some(segs[1].to_string());
+        }
+    }
+    None
+}
+
+pub fn is_playlist_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.path().contains("/playlist") {
+        return true;
+    }
+    parsed.query_pairs().any(|(k, v)| k == "list" && !v.trim().is_empty())
+}
+
+pub fn stream_cache_key(page_url: &str) -> String {
+    if let Some(id) = extract_youtube_video_id(page_url) {
+        format!("vid:{id}")
+    } else {
+        page_url.trim().to_string()
+    }
+}
+
+pub fn track_from_bookmark(bm: &YoutubeBookmark) -> Track {
+    let vid = extract_youtube_video_id(&bm.url).unwrap_or_else(|| bm.id.clone());
+    Track {
+        id: format!("yt:{vid}"),
+        nasne_ip: "YouTube".to_string(),
+        title: bm.title.clone(),
+        artist: if bm.artist.is_empty() {
+            "YouTube".to_string()
+        } else {
+            bm.artist.clone()
+        },
+        album: "YouTube".to_string(),
+        duration: bm.duration.clone(),
+        format: "YOUTUBE".to_string(),
+        url: format!("{YOUTUBE_URL_PREFIX}{}", bm.url),
+    }
+}
+
+struct CachedStream {
+    info: DirectStreamInfo,
+    fetched_at: Instant,
+}
+
+pub struct YoutubeStreamCache {
+    ttl: Duration,
+    entries: Mutex<HashMap<String, CachedStream>>,
+    in_flight: Mutex<HashSet<String>>,
+}
+
+impl YoutubeStreamCache {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ttl: Duration::from_secs(STREAM_CACHE_TTL_SECS),
+            entries: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub fn get(&self, page_url: &str) -> Option<DirectStreamInfo> {
+        let key = stream_cache_key(page_url);
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(entry) = guard.get(&key) {
+            if entry.fetched_at.elapsed() < self.ttl {
+                return Some(entry.info.clone());
+            }
+            guard.remove(&key);
+        }
+        None
+    }
+
+    pub fn put(&self, page_url: &str, info: DirectStreamInfo) {
+        let key = stream_cache_key(page_url);
+        let mut guard = self.entries.lock().unwrap();
+        if guard.len() >= STREAM_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            // Evict expired first, otherwise evict oldest
+            let ttl = self.ttl;
+            guard.retain(|_, v| v.fetched_at.elapsed() < ttl);
+            if guard.len() >= STREAM_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(
+            key,
+            CachedStream {
+                info,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn invalidate(&self, page_url: &str) {
+        let key = stream_cache_key(page_url);
+        self.entries.lock().unwrap().remove(&key);
+    }
+
+    pub fn try_begin_prefetch(&self, page_url: &str) -> bool {
+        if self.get(page_url).is_some() {
+            return false;
+        }
+        let key = stream_cache_key(page_url);
+        self.in_flight.lock().unwrap().insert(key)
+    }
+
+    pub fn end_prefetch(&self, page_url: &str) {
+        let key = stream_cache_key(page_url);
+        self.in_flight.lock().unwrap().remove(&key);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,6 +562,94 @@ pub async fn resolve_direct_audio_stream(
     })
 }
 
+/// Resolve both Track metadata and direct audio stream URL in a single yt-dlp invocation
+/// (used for direct single-video URL playback to avoid running yt-dlp twice).
+pub async fn resolve_single_youtube_video(
+    ytdlp_path: &Path,
+    raw_url: &str,
+) -> Result<(Track, DirectStreamInfo), String> {
+    let valid_url = validate_youtube_url(raw_url)?;
+
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args([
+        "-f",
+        "bestaudio[ext=webm]/bestaudio",
+        "--dump-single-json",
+        "--no-playlist",
+        "--no-warnings",
+        "--",
+        &valid_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "yt-dlp が見つかりません。`winget install yt-dlp.yt-dlp` でインストールするか、yt-dlp.exe をプロジェクト直下に配置してください。".to_string()
+        } else {
+            format!("yt-dlp の起動に失敗しました: {e}")
+        }
+    })?;
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(RESOLVE_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| format!("YouTube 情報の取得がタイムアウトしました（{RESOLVE_TIMEOUT_SECS}秒）"))?
+    .map_err(|e| format!("yt-dlp の実行中にエラーが発生しました: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("不明なエラー")
+            .trim();
+        return Err(format!("YouTube の解析に失敗しました: {detail}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("yt-dlp JSON パース失敗: {e}"))?;
+
+    let tracks = parse_ytdlp_json_lines(trimmed, &valid_url);
+    let track = tracks
+        .into_iter()
+        .next()
+        .ok_or_else(|| "再生可能な YouTube 動画が見つかりませんでした".to_string())?;
+
+    let stream_url = v
+        .get("url")
+        .and_then(|x| x.as_str())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .ok_or_else(|| "YouTube の音声ストリーム URL を取得できませんでした".to_string())?
+        .to_string();
+
+    let mut headers = Vec::new();
+    if let Some(obj) = v.get("http_headers").and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            if let Some(s) = val.as_str() {
+                if !k.contains('\r') && !k.contains('\n') && !s.contains('\r') && !s.contains('\n') {
+                    headers.push((k.clone(), s.to_string()));
+                }
+            }
+        }
+    }
+
+    Ok((
+        track,
+        DirectStreamInfo {
+            url: stream_url,
+            headers,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +684,37 @@ mod tests {
         assert_eq!(tracks[1].id, "yt:live01");
         assert_eq!(tracks[1].duration, "LIVE");
         assert_eq!(tracks[1].url, "yt:https://www.youtube.com/watch?v=live01");
+    }
+
+    #[test]
+    fn test_cache_key_and_playlist_detection() {
+        assert_eq!(
+            stream_cache_key("https://youtu.be/_XG_efZnTm8?si=Bxyi2y-o1BHbkoDv"),
+            "vid:_XG_efZnTm8"
+        );
+        assert_eq!(
+            stream_cache_key("https://www.youtube.com/watch?v=_XG_efZnTm8&t=10"),
+            "vid:_XG_efZnTm8"
+        );
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=_XG_efZnTm8"));
+        assert!(!is_playlist_url("https://youtu.be/_XG_efZnTm8?si=abc"));
+        assert!(is_playlist_url("https://www.youtube.com/watch?v=_XG_efZnTm8&list=PL123"));
+        assert!(is_playlist_url("https://www.youtube.com/playlist?list=PL123"));
+    }
+
+    #[test]
+    fn test_stream_cache_put_get_invalidate() {
+        let cache = YoutubeStreamCache::new();
+        let info = DirectStreamInfo {
+            url: "https://example.googlevideo.com/audio".to_string(),
+            headers: vec![("User-Agent".to_string(), "test".to_string())],
+        };
+        cache.put("https://youtu.be/abc12345678?si=xyz", info.clone());
+        let hit = cache.get("https://www.youtube.com/watch?v=abc12345678");
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().url, info.url);
+
+        cache.invalidate("https://youtu.be/abc12345678");
+        assert!(cache.get("https://www.youtube.com/watch?v=abc12345678").is_none());
     }
 }
