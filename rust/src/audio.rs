@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::config::{AppConfig, DlnaStreamMode, CHANNELS, LIVE_CONTENT_LENGTH};
+use crate::config::{AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH};
 use crate::nasne::{get_all_tracks, CatalogMap, Track};
 use crate::youtube::{resolve_direct_audio_stream, YOUTUBE_URL_PREFIX};
 
@@ -63,6 +63,8 @@ struct PlayerInner {
     history: VecDeque<Track>,
     volume: f64,
     shuffle: bool,
+    norm_mode: NormMode,
+    norm_target_lufs: f64,
     elapsed_bytes: u64,
     generation: u64,
     ffmpeg_abort: Option<AbortHandle>,
@@ -82,6 +84,8 @@ pub struct PlayerSnapshot {
     pub elapsed_sec: u64,
     pub volume_pct: u32,
     pub shuffle: bool,
+    pub norm_mode: NormMode,
+    pub norm_target_lufs: f64,
     pub queue: Vec<Track>,
     pub queue_count: usize,
     pub connected_clients: Vec<ConnectedClientInfo>,
@@ -104,6 +108,8 @@ impl AudioEngine {
         let silence_chunk = Bytes::from(vec![0u8; cfg.chunk_bytes]);
         let max_pcm_buffer = cfg.byte_rate * 2;
         let low_pcm_buffer = cfg.byte_rate / 2;
+        let init_norm_mode = cfg.norm_mode;
+        let init_norm_target = cfg.norm_target_lufs;
 
         let engine = Arc::new(Self {
             cfg,
@@ -115,6 +121,8 @@ impl AudioEngine {
                 history: VecDeque::new(),
                 volume: 0.85,
                 shuffle: false,
+                norm_mode: init_norm_mode,
+                norm_target_lufs: init_norm_target,
                 elapsed_bytes: 0,
                 generation: 0,
                 ffmpeg_abort: None,
@@ -156,6 +164,8 @@ impl AudioEngine {
             elapsed_sec: guard.elapsed_bytes / (self.cfg.byte_rate as u64),
             volume_pct: (guard.volume * 100.0).round() as u32,
             shuffle: guard.shuffle,
+            norm_mode: guard.norm_mode,
+            norm_target_lufs: guard.norm_target_lufs,
             queue: guard.queue.iter().take(50).cloned().collect(),
             queue_count: guard.queue.len(),
             connected_clients: guard
@@ -392,12 +402,29 @@ impl AudioEngine {
         guard.queue.clear();
     }
 
+    pub fn set_norm_mode(&self, mode: NormMode, target_lufs: Option<f64>) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.norm_mode = mode;
+        if let Some(t) = target_lufs {
+            if t.is_finite() {
+                guard.norm_target_lufs = t.clamp(-24.0, -10.0);
+            }
+        }
+        println!(
+            "[Audio] Normalization updated: mode={}, target={} LUFS (applies from next track)",
+            guard.norm_mode.as_str(),
+            guard.norm_target_lufs
+        );
+    }
+
     fn build_ffmpeg_args(
         &self,
         input: &str,
         low_latency: bool,
         is_youtube: bool,
         http_headers: &[(String, String)],
+        norm_mode: NormMode,
+        norm_target_lufs: f64,
     ) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
         if is_youtube {
@@ -446,6 +473,19 @@ impl AudioEngine {
             "-i".to_string(),
             input.to_string(),
             "-vn".to_string(),
+        ]);
+        match norm_mode {
+            NormMode::Off => {}
+            NormMode::Loudnorm => {
+                args.push("-af".to_string());
+                args.push(format!("loudnorm=I={norm_target_lufs:.1}:TP=-1.5:LRA=11"));
+            }
+            NormMode::Dynaudnorm => {
+                args.push("-af".to_string());
+                args.push("dynaudnorm=f=150:g=15:p=0.95".to_string());
+            }
+        }
+        args.extend([
             "-f".to_string(),
             "s16be".to_string(),
             "-ar".to_string(),
@@ -458,11 +498,30 @@ impl AudioEngine {
     }
 
     fn spawn_ffmpeg_for_track(self: &Arc<Self>, track: Track, gen: u64, low_latency: bool) {
+        self.spawn_ffmpeg_for_track_inner(track, gen, low_latency, true);
+    }
+
+    fn spawn_ffmpeg_for_track_inner(
+        self: &Arc<Self>,
+        track: Track,
+        gen: u64,
+        low_latency: bool,
+        allow_norm: bool,
+    ) {
         let engine = Arc::clone(self);
         let yt_page_url = track.url.strip_prefix(YOUTUBE_URL_PREFIX).map(String::from);
         let is_youtube = yt_page_url.is_some();
         let ffmpeg_path = self.cfg.ffmpeg_path.clone();
         let ytdlp_path = self.cfg.ytdlp_path.clone();
+        let (norm_mode, norm_target_lufs) = {
+            let guard = self.inner.lock().unwrap();
+            let mode = if allow_norm {
+                guard.norm_mode
+            } else {
+                NormMode::Off
+            };
+            (mode, guard.norm_target_lufs)
+        };
 
         let handle = tokio::spawn(async move {
             let (input_url, headers) = if let Some(ref page_url) = yt_page_url {
@@ -488,7 +547,14 @@ impl AudioEngine {
                 }
             }
 
-            let args = engine.build_ffmpeg_args(&input_url, low_latency, is_youtube, &headers);
+            let args = engine.build_ffmpeg_args(
+                &input_url,
+                low_latency,
+                is_youtube,
+                &headers,
+                norm_mode,
+                norm_target_lufs,
+            );
 
             let mut child = match Command::new(&ffmpeg_path)
                 .args(&args)
@@ -591,33 +657,37 @@ impl AudioEngine {
             let status = child.wait().await.ok();
             let code = status.and_then(|s| s.code()).unwrap_or(-1);
 
-            let should_retry = {
+            let retry_plan = {
                 let mut guard = engine.inner.lock().unwrap();
                 if guard.generation != gen {
                     return;
                 }
-                if !is_youtube
-                    && low_latency
-                    && emitted_bytes == 0
-                    && guard.state != PlayerState::Stopped
+                let still_active = guard.state != PlayerState::Stopped
                     && guard
                         .current_track
                         .as_ref()
                         .map(|t| t.id == track.id)
-                        .unwrap_or(false)
-                {
-                    true
+                        .unwrap_or(false);
+                if emitted_bytes == 0 && still_active {
+                    if !is_youtube && low_latency {
+                        Some((false, allow_norm, "low-latency probe"))
+                    } else if allow_norm && norm_mode != NormMode::Off {
+                        Some((false, false, "normalization filter"))
+                    } else {
+                        guard.ffmpeg_ended = true;
+                        None
+                    }
                 } else {
                     guard.ffmpeg_ended = true;
-                    false
+                    None
                 }
             };
 
-            if should_retry {
+            if let Some((next_low, next_norm, reason)) = retry_plan {
                 eprintln!(
-                    "[ffmpeg] Low-latency probe returned 0 bytes (exit {code}), retrying with default options..."
+                    "[ffmpeg] Returned 0 bytes during {reason} (exit {code}), retrying (low_latency={next_low}, norm={next_norm})..."
                 );
-                engine.spawn_ffmpeg_for_track(track, gen, false);
+                engine.spawn_ffmpeg_for_track_inner(track, gen, next_low, next_norm);
             }
         });
 

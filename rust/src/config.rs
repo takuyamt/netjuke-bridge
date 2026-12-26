@@ -30,12 +30,40 @@ impl DlnaStreamMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormMode {
+    Off,
+    Loudnorm,
+    Dynaudnorm,
+}
+
+impl NormMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NormMode::Off => "off",
+            NormMode::Loudnorm => "loudnorm",
+            NormMode::Dynaudnorm => "dynaudnorm",
+        }
+    }
+
+    pub fn parse_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(NormMode::Off),
+            "loudnorm" => Some(NormMode::Loudnorm),
+            "dynaudnorm" => Some(NormMode::Dynaudnorm),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub http_port: u16,
     pub local_ip: Ipv4Addr,
     pub sample_rate: u32,
     pub stream_mode: DlnaStreamMode,
+    pub norm_mode: NormMode,
+    pub norm_target_lufs: f64,
     pub byte_rate: usize,
     pub tick_ms: u64,
     pub chunk_bytes: usize,
@@ -84,6 +112,24 @@ impl AppConfig {
             }
         };
 
+        let norm_mode = match std::env::var("LOUDNORM_MODE") {
+            Ok(v) if !v.trim().is_empty() => match NormMode::parse_opt(&v) {
+                Some(m) => m,
+                None => {
+                    eprintln!("[Audio] Unsupported LOUDNORM_MODE={v}, falling back to loudnorm");
+                    NormMode::Loudnorm
+                }
+            },
+            _ => NormMode::Loudnorm,
+        };
+
+        let norm_target_lufs = std::env::var("LOUDNORM_TARGET_LUFS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-24.0, -10.0))
+            .unwrap_or(-16.0);
+
         let byte_rate = (sample_rate as usize) * FRAME_BYTES;
 
         let tick_ms = resolve_tick_ms(byte_rate);
@@ -110,6 +156,8 @@ impl AppConfig {
             local_ip,
             sample_rate,
             stream_mode,
+            norm_mode,
+            norm_target_lufs,
             byte_rate,
             tick_ms,
             chunk_bytes,

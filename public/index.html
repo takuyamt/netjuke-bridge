@@ -431,7 +431,17 @@
     </div>
     <div class="queue-bar">
       <span id="queueInfo">キュー: 0 曲</span>
-      <button class="btn-sm" onclick="clearQueue()">キューをクリア</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <label class="toggle-label" title="次の曲から反映されます">
+          音量揃え:
+          <select id="normModeSelect" onchange="setNormMode(this.value)" style="padding:4px 8px;font-size:0.78rem;">
+            <option value="loudnorm">標準 (loudnorm -16LUFS)</option>
+            <option value="dynaudnorm">動画・トーク (dynaudnorm)</option>
+            <option value="off">OFF</option>
+          </select>
+        </label>
+        <button class="btn-sm" onclick="clearQueue()">キューをクリア</button>
+      </div>
     </div>
   </div>
 
@@ -675,6 +685,14 @@ async function pollStatus() {
     if (document.activeElement !== document.getElementById('volSlider')) {
       document.getElementById('volSlider').value = s.volume;
     }
+    const normSel = document.getElementById('normModeSelect');
+    if (normSel && s.normMode && document.activeElement !== normSel) {
+      normSel.value = s.normMode;
+    }
+    if (normSel && typeof s.normTargetLufs === 'number') {
+      const opt = normSel.querySelector('option[value="loudnorm"]');
+      if (opt) opt.textContent = `標準 (loudnorm ${s.normTargetLufs}LUFS)`;
+    }
 
     const qPreview = s.queue.slice(0, 3).map(t => t.title).join(' → ');
     document.getElementById('queueInfo').textContent = `キュー: ${s.queueCount} 曲${qPreview ? ' (' + qPreview + ')' : ''}`;
@@ -908,6 +926,16 @@ async function shufflePlay() {
   }
   try {
     await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
+  } finally {
+    pollStatus();
+  }
+}
+
+async function setNormMode(mode) {
+  statusSeq += 1;
+  if (currentStatus) currentStatus.normMode = mode;
+  try {
+    await api('/api/control', 'POST', { action: 'norm_mode', mode });
   } finally {
     pollStatus();
   }
