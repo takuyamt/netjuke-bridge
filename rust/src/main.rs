@@ -751,8 +751,15 @@ fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
         // Wait briefly on startup so nasne indexing and initial HTTP requests aren't contested
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         const MAX_WARMUP_BOOKMARKS: usize = 10;
-        const REFRESH_THRESHOLD_SECS: u64 = 40 * 60;
-        const WARMUP_INTERVAL_SECS: u64 = 45 * 60;
+        let interval_mins: u64 = std::env::var("YT_WARMUP_INTERVAL_MINS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(180); // Default: 3 hours (0 = startup once only)
+        let refresh_threshold_secs: u64 = if interval_mins > 30 {
+            (interval_mins - 30) * 60
+        } else {
+            interval_mins.saturating_mul(60)
+        };
 
         loop {
             let targets: Vec<String> = st
@@ -766,9 +773,10 @@ fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
 
             let mut warmed = 0usize;
             for url in targets {
-                if st
-                    .yt_stream_cache
-                    .is_fresh_within(&url, std::time::Duration::from_secs(REFRESH_THRESHOLD_SECS))
+                if refresh_threshold_secs > 0
+                    && st
+                        .yt_stream_cache
+                        .is_fresh_within(&url, std::time::Duration::from_secs(refresh_threshold_secs))
                 {
                     continue;
                 }
@@ -790,7 +798,10 @@ fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
             if warmed > 0 {
                 println!("[yt-dlp] Warmed up {warmed} YouTube bookmark stream URL(s)");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(WARMUP_INTERVAL_SECS)).await;
+            if interval_mins == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(interval_mins * 60)).await;
         }
     });
 }

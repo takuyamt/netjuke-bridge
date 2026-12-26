@@ -14,7 +14,7 @@ use crate::nasne::Track;
 pub const YOUTUBE_URL_PREFIX: &str = "yt:";
 const MAX_PLAYLIST_ITEMS: usize = 50;
 const RESOLVE_TIMEOUT_SECS: u64 = 25;
-const STREAM_CACHE_TTL_SECS: u64 = 3600; // 1 hour (YouTube signed URLs typically last ~6h)
+const STREAM_CACHE_TTL_SECS: u64 = 4 * 3600; // 4 hours (YouTube signed URLs typically last ~6h; 0-byte retry handles early expiry)
 const STREAM_CACHE_MAX_ENTRIES: usize = 100;
 
 pub fn extract_youtube_video_id(raw_url: &str) -> Option<String> {
