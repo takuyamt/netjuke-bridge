@@ -58,6 +58,27 @@ struct LiveClient {
 }
 
 const MIN_VOLUME_DB: f64 = -48.0;
+const INTRO_SOFT_START_DB: f64 = -4.0;
+const INTRO_SOFT_HOLD_SEC: f64 = 0.3;
+const INTRO_SOFT_RAMP_END_SEC: f64 = 2.5;
+
+/// Gentle gain attenuation for the first ~2.5s of a normalized track to soften 1-pass overshoot.
+fn intro_soft_start_gain(elapsed_bytes: u64, byte_rate: usize, norm_mode: NormMode) -> f64 {
+    if norm_mode == NormMode::Off || byte_rate == 0 {
+        return 1.0;
+    }
+    let t = (elapsed_bytes as f64) / (byte_rate as f64);
+    if t >= INTRO_SOFT_RAMP_END_SEC {
+        return 1.0;
+    }
+    let db = if t <= INTRO_SOFT_HOLD_SEC {
+        INTRO_SOFT_START_DB
+    } else {
+        let ratio = (t - INTRO_SOFT_HOLD_SEC) / (INTRO_SOFT_RAMP_END_SEC - INTRO_SOFT_HOLD_SEC);
+        INTRO_SOFT_START_DB * (1.0 - ratio)
+    };
+    10.0_f64.powf(db / 20.0)
+}
 
 /// Convert UI slider percentage (0..=100) to linear amplitude gain via a -48dB..0dB logarithmic curve.
 pub fn volume_pct_to_gain(pct: f64) -> f64 {
@@ -595,11 +616,11 @@ impl AudioEngine {
             NormMode::Off => {}
             NormMode::Loudnorm => {
                 args.push("-af".to_string());
-                args.push(format!("loudnorm=I={norm_target_lufs:.1}:TP=-1.5:LRA=11"));
+                args.push(format!("loudnorm=I={norm_target_lufs:.1}:TP=-2.0:LRA=11"));
             }
             NormMode::Dynaudnorm => {
                 args.push("-af".to_string());
-                args.push("dynaudnorm=f=150:g=15:p=0.95".to_string());
+                args.push("dynaudnorm=f=150:g=15:p=0.95:m=3.0".to_string());
             }
         }
         args.extend([
@@ -854,8 +875,17 @@ impl AudioEngine {
                     let mut wrote_audio = false;
 
                     if guard.state == PlayerState::Playing {
-                        let target_gain = volume_pct_to_gain(guard.volume_pct);
-                        let start_gain = guard.last_applied_gain;
+                        let intro_gain = intro_soft_start_gain(
+                            guard.elapsed_bytes,
+                            engine.cfg.byte_rate,
+                            guard.norm_mode,
+                        );
+                        let target_gain = volume_pct_to_gain(guard.volume_pct) * intro_gain;
+                        let start_gain = if guard.elapsed_bytes == 0 && guard.norm_mode != NormMode::Off {
+                            target_gain
+                        } else {
+                            guard.last_applied_gain
+                        };
                         if guard.pcm_buf.len() >= chunk_bytes {
                             let raw = drain_pcm(&mut guard.pcm_buf, chunk_bytes);
                             out_chunk = apply_volume_s16be(
