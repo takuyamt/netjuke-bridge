@@ -109,6 +109,15 @@ impl YoutubeStreamCache {
         None
     }
 
+    pub fn is_fresh_within(&self, page_url: &str, max_age: Duration) -> bool {
+        let key = stream_cache_key(page_url);
+        let guard = self.entries.lock().unwrap();
+        guard
+            .get(&key)
+            .map(|e| e.fetched_at.elapsed() < max_age)
+            .unwrap_or(false)
+    }
+
     pub fn put(&self, page_url: &str, info: DirectStreamInfo) {
         let key = stream_cache_key(page_url);
         let mut guard = self.entries.lock().unwrap();
@@ -144,6 +153,10 @@ impl YoutubeStreamCache {
         if self.get(page_url).is_some() {
             return false;
         }
+        self.try_begin_refresh(page_url)
+    }
+
+    pub fn try_begin_refresh(&self, page_url: &str) -> bool {
         let key = stream_cache_key(page_url);
         self.in_flight.lock().unwrap().insert(key)
     }

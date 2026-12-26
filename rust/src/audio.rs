@@ -327,18 +327,7 @@ impl AudioEngine {
         self.prefetch_next_youtube_in_queue();
     }
 
-    fn prefetch_next_youtube_in_queue(self: &Arc<Self>) {
-        let next_yt_url = {
-            let guard = self.inner.lock().unwrap();
-            guard
-                .queue
-                .front()
-                .and_then(|t| t.url.strip_prefix(YOUTUBE_URL_PREFIX))
-                .map(String::from)
-        };
-        let Some(page_url) = next_yt_url else {
-            return;
-        };
+    pub fn prefetch_youtube_url(&self, page_url: String) {
         if !self.yt_stream_cache.try_begin_prefetch(&page_url) {
             return;
         }
@@ -348,7 +337,7 @@ impl AudioEngine {
             match resolve_direct_audio_stream(&ytdlp_path, &page_url).await {
                 Ok(info) => {
                     cache.put(&page_url, info);
-                    println!("[yt-dlp] Prefetched next queue track stream URL");
+                    println!("[yt-dlp] Prefetched stream URL: {page_url}");
                 }
                 Err(err) => {
                     eprintln!("[yt-dlp] Prefetch failed (will retry on play): {err}");
@@ -356,6 +345,20 @@ impl AudioEngine {
             }
             cache.end_prefetch(&page_url);
         });
+    }
+
+    fn prefetch_next_youtube_in_queue(self: &Arc<Self>) {
+        let next_yt_url = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .queue
+                .front()
+                .and_then(|t| t.url.strip_prefix(YOUTUBE_URL_PREFIX))
+                .map(String::from)
+        };
+        if let Some(page_url) = next_yt_url {
+            self.prefetch_youtube_url(page_url);
+        }
     }
 
     pub async fn start_from_options(self: &Arc<Self>, opts: PlayOptions) {

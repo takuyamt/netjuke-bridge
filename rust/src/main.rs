@@ -153,6 +153,7 @@ async fn main() {
 
     spawn_ssdp(Arc::clone(&cfg), dlna_tx);
     index_all_nasnes(&catalog, &http_client);
+    spawn_youtube_bookmark_warmup(Arc::clone(&state));
 
     axum::serve(
         listener,
@@ -581,6 +582,10 @@ async fn api_youtube_play(
     let first = tracks[0].clone();
 
     if body.auto_boot && !st.audio.is_connected() {
+        // Prefetch first YouTube track while NAS-D55HD boots and connects (~15s)
+        if let Some(page_url) = first.url.strip_prefix(youtube::YOUTUBE_URL_PREFIX) {
+            st.audio.prefetch_youtube_url(page_url.to_string());
+        }
         let auto_res = st.automation.start(AutomationStartOptions {
             skip_power_on: body.skip_power_on,
             direct_tracks: Some(tracks),
@@ -725,12 +730,69 @@ async fn api_youtube_bookmarks_add(
 
     let bm = youtube::make_bookmark_from_tracks(valid_url, custom_title, &tracks);
     match st.yt_bookmarks.add(bm) {
-        Ok((bookmark, bookmarks)) => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "bookmark": bookmark, "bookmarks": bookmarks })),
-        ),
+        Ok((bookmark, bookmarks)) => {
+            if bookmark.item_count <= 1 && !youtube::is_playlist_url(&bookmark.url) {
+                st.audio.prefetch_youtube_url(bookmark.url.clone());
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "bookmark": bookmark, "bookmarks": bookmarks })),
+            )
+        }
         Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
     }
+}
+
+fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
+    if !st.cfg.ytdlp_available || st.cfg.disable_ssdp {
+        return;
+    }
+    tokio::spawn(async move {
+        // Wait briefly on startup so nasne indexing and initial HTTP requests aren't contested
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        const MAX_WARMUP_BOOKMARKS: usize = 10;
+        const REFRESH_THRESHOLD_SECS: u64 = 40 * 60;
+        const WARMUP_INTERVAL_SECS: u64 = 45 * 60;
+
+        loop {
+            let targets: Vec<String> = st
+                .yt_bookmarks
+                .list()
+                .into_iter()
+                .filter(|bm| bm.item_count <= 1 && !youtube::is_playlist_url(&bm.url))
+                .take(MAX_WARMUP_BOOKMARKS)
+                .map(|bm| bm.url)
+                .collect();
+
+            let mut warmed = 0usize;
+            for url in targets {
+                if st
+                    .yt_stream_cache
+                    .is_fresh_within(&url, std::time::Duration::from_secs(REFRESH_THRESHOLD_SECS))
+                {
+                    continue;
+                }
+                if !st.yt_stream_cache.try_begin_refresh(&url) {
+                    continue;
+                }
+                match youtube::resolve_direct_audio_stream(&st.cfg.ytdlp_path, &url).await {
+                    Ok(info) => {
+                        st.yt_stream_cache.put(&url, info);
+                        warmed += 1;
+                    }
+                    Err(err) => {
+                        eprintln!("[yt-dlp] Warmup failed for {url}: {err}");
+                    }
+                }
+                st.yt_stream_cache.end_prefetch(&url);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            if warmed > 0 {
+                println!("[yt-dlp] Warmed up {warmed} YouTube bookmark stream URL(s)");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(WARMUP_INTERVAL_SECS)).await;
+        }
+    });
 }
 
 async fn api_youtube_bookmarks_delete(
