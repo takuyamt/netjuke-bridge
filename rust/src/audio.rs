@@ -60,6 +60,9 @@ const MIN_VOLUME_DB: f64 = -48.0;
 
 /// Convert UI slider percentage (0..=100) to linear amplitude gain via a -48dB..0dB logarithmic curve.
 pub fn volume_pct_to_gain(pct: f64) -> f64 {
+    if !pct.is_finite() {
+        return 0.0;
+    }
     let clamped = pct.clamp(0.0, 100.0);
     if clamped <= 0.0 {
         return 0.0;
@@ -113,6 +116,7 @@ struct PlayerInner {
     queue: VecDeque<Track>,
     history: VecDeque<Track>,
     volume_pct: f64,
+    last_applied_gain: f64,
     dither_rng: DitherRng,
     shuffle: bool,
     norm_mode: NormMode,
@@ -172,6 +176,7 @@ impl AudioEngine {
                 queue: VecDeque::new(),
                 history: VecDeque::new(),
                 volume_pct: 100.0,
+                last_applied_gain: 1.0,
                 dither_rng: DitherRng::new(0x5eed_cafe_beef_1234),
                 shuffle: false,
                 norm_mode: init_norm_mode,
@@ -414,6 +419,9 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, volume_pct: f64) {
+        if !volume_pct.is_finite() {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap();
         guard.volume_pct = volume_pct.clamp(0.0, 100.0);
     }
@@ -769,15 +777,18 @@ impl AudioEngine {
                     let mut wrote_audio = false;
 
                     if guard.state == PlayerState::Playing {
-                        let gain = volume_pct_to_gain(guard.volume_pct);
+                        let target_gain = volume_pct_to_gain(guard.volume_pct);
+                        let start_gain = guard.last_applied_gain;
                         if guard.pcm_buf.len() >= chunk_bytes {
                             let raw = drain_pcm(&mut guard.pcm_buf, chunk_bytes);
                             out_chunk = apply_volume_s16be(
                                 &raw,
-                                gain,
+                                start_gain,
+                                target_gain,
                                 &mut guard.dither_rng,
                                 &engine.silence_chunk,
                             );
+                            guard.last_applied_gain = target_gain;
                             guard.elapsed_bytes += chunk_bytes as u64;
                             wrote_audio = true;
                         } else if guard.ffmpeg_ended {
@@ -785,10 +796,12 @@ impl AudioEngine {
                                 let raw = drain_pcm(&mut guard.pcm_buf, chunk_bytes);
                                 out_chunk = apply_volume_s16be(
                                     &raw,
-                                    gain,
+                                    start_gain,
+                                    target_gain,
                                     &mut guard.dither_rng,
                                     &engine.silence_chunk,
                                 );
+                                guard.last_applied_gain = target_gain;
                                 guard.elapsed_bytes += chunk_bytes as u64;
                                 wrote_audio = true;
                             } else {
@@ -882,25 +895,42 @@ fn drain_pcm(buf: &mut VecDeque<u8>, need: usize) -> Vec<u8> {
     out
 }
 
-fn apply_volume_s16be(buf: &[u8], gain: f64, rng: &mut DitherRng, silence: &Bytes) -> Bytes {
-    // 100% (0.0 dB): bit-perfect passthrough without dithering
-    if gain >= 0.999_999 {
+fn apply_volume_s16be(
+    buf: &[u8],
+    start_gain: f64,
+    end_gain: f64,
+    rng: &mut DitherRng,
+    silence: &Bytes,
+) -> Bytes {
+    // 100% (0.0 dB) steady: bit-perfect passthrough without dithering
+    if start_gain >= 0.999_999 && end_gain >= 0.999_999 {
         return Bytes::copy_from_slice(buf);
     }
-    // 0% (mute): pure silence without dither noise floor
-    if gain <= 0.0 {
+    // 0% (mute) steady: pure silence without dither noise floor
+    if start_gain <= 0.0 && end_gain <= 0.0 {
         return silence.clone();
     }
     let mut out = vec![0u8; buf.len()];
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        let s = i16::from_be_bytes([buf[i], buf[i + 1]]) as f64;
-        let dithered = s * gain + rng.next_tpdf();
-        let scaled = dithered.round().clamp(-32768.0, 32767.0) as i16;
-        let be = scaled.to_be_bytes();
-        out[i] = be[0];
-        out[i + 1] = be[1];
-        i += 2;
+    let frames = buf.len() / 4; // stereo s16be = 4 bytes per frame
+    let ramp = (end_gain - start_gain).abs() > 1e-7 && frames > 1;
+    let denom = if frames > 1 { (frames - 1) as f64 } else { 1.0 };
+
+    for f in 0..frames {
+        let gain = if ramp {
+            start_gain + (end_gain - start_gain) * (f as f64 / denom)
+        } else {
+            end_gain
+        };
+        let base = f * 4;
+        for ch in 0..2 {
+            let i = base + ch * 2;
+            let s = i16::from_be_bytes([buf[i], buf[i + 1]]) as f64;
+            let dithered = s * gain + rng.next_tpdf();
+            let scaled = dithered.round().clamp(-32768.0, 32767.0) as i16;
+            let be = scaled.to_be_bytes();
+            out[i] = be[0];
+            out[i + 1] = be[1];
+        }
     }
     Bytes::from(out)
 }
@@ -913,6 +943,7 @@ mod tests {
     fn test_volume_pct_to_gain_log_curve() {
         assert_eq!(volume_pct_to_gain(0.0), 0.0);
         assert_eq!(volume_pct_to_gain(100.0), 1.0);
+        assert_eq!(volume_pct_to_gain(f64::NAN), 0.0);
         // 50% -> -24.0 dB -> 10^(-24/20) = 0.0630957...
         let g50 = volume_pct_to_gain(50.0);
         assert!((g50 - 0.0630957).abs() < 1e-4, "g50={g50}");
@@ -932,11 +963,11 @@ mod tests {
         }
 
         // 100% bit-perfect passthrough
-        let pass = apply_volume_s16be(&raw, 1.0, &mut rng, &silence);
+        let pass = apply_volume_s16be(&raw, 1.0, 1.0, &mut rng, &silence);
         assert_eq!(&pass[..], &raw[..]);
 
         // 0% pure silence
-        let muted = apply_volume_s16be(&raw, 0.0, &mut rng, &silence);
+        let muted = apply_volume_s16be(&raw, 0.0, 0.0, &mut rng, &silence);
         assert!(muted.iter().all(|&b| b == 0));
 
         // Low volume with TPDF dither: constant input should produce slight +/-1 LSB variation around target
@@ -945,7 +976,7 @@ mod tests {
             const_buf.extend_from_slice(&1000i16.to_be_bytes());
         }
         let gain = volume_pct_to_gain(25.0); // -36 dB -> ~15.85 LSB
-        let out = apply_volume_s16be(&const_buf, gain, &mut rng, &silence);
+        let out = apply_volume_s16be(&const_buf, gain, gain, &mut rng, &silence);
         let mut min_s = i16::MAX;
         let mut max_s = i16::MIN;
         let mut sum: i64 = 0;
@@ -959,5 +990,12 @@ mod tests {
         let expected = 1000.0 * gain;
         assert!((mean - expected).abs() < 0.25, "mean={mean}, expected={expected}");
         assert!(max_s > min_s, "expected TPDF dither spread, got min={min_s} max={max_s}");
+
+        // Gain ramp smoothing: 0.0 -> 1.0 should ramp smoothly across stereo frames
+        let ramped = apply_volume_s16be(&const_buf, 0.0, 1.0, &mut rng, &silence);
+        let first_l = i16::from_be_bytes([ramped[0], ramped[1]]);
+        let last_l = i16::from_be_bytes([ramped[1996], ramped[1997]]);
+        assert!(first_l.abs() <= 2, "expected ramp start near 0, got {first_l}");
+        assert!((last_l - 1000).abs() <= 2, "expected ramp end near 1000, got {last_l}");
     }
 }

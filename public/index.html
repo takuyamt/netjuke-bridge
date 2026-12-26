@@ -691,9 +691,9 @@ async function pollStatus() {
     }
 
     document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
-    document.getElementById('volVal').textContent = fmtVolLabel(s.volume);
     if (document.activeElement !== document.getElementById('volSlider')) {
       document.getElementById('volSlider').value = s.volume;
+      document.getElementById('volVal').textContent = fmtVolLabel(s.volume);
     }
     const normSel = document.getElementById('normModeSelect');
     if (normSel && s.normMode && document.activeElement !== normSel) {
