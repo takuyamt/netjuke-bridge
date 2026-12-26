@@ -551,7 +551,11 @@ async fn api_youtube_play(
         // Fast path 2: Single video URL -> resolve metadata + direct stream URL in ONE yt-dlp call
         match youtube::resolve_single_youtube_video(&st.cfg.ytdlp_path, &valid_url).await {
             Ok((track, direct_info)) => {
-                st.yt_stream_cache.put(&valid_url, direct_info);
+                let cache_url = track
+                    .url
+                    .strip_prefix(youtube::YOUTUBE_URL_PREFIX)
+                    .unwrap_or(&valid_url);
+                st.yt_stream_cache.put(cache_url, direct_info);
                 vec![track]
             }
             Err(err) => {
@@ -644,6 +648,23 @@ async fn api_youtube_queue(
 
     let tracks = if let Some(bm) = matched_single_bm {
         vec![youtube::track_from_bookmark(&bm)]
+    } else if !youtube::is_playlist_url(&valid_url) {
+        match youtube::resolve_single_youtube_video(&st.cfg.ytdlp_path, &valid_url).await {
+            Ok((track, direct_info)) => {
+                let cache_url = track
+                    .url
+                    .strip_prefix(youtube::YOUTUBE_URL_PREFIX)
+                    .unwrap_or(&valid_url);
+                st.yt_stream_cache.put(cache_url, direct_info);
+                vec![track]
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                );
+            }
+        }
     } else {
         match youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, &valid_url).await {
             Ok(t) => t,

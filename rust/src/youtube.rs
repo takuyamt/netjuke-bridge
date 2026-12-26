@@ -490,80 +490,8 @@ pub struct DirectStreamInfo {
     pub headers: Vec<(String, String)>,
 }
 
-pub async fn resolve_direct_audio_stream(
-    ytdlp_path: &Path,
-    page_url: &str,
-) -> Result<DirectStreamInfo, String> {
-    let valid_url = validate_youtube_url(page_url)?;
-
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.args([
-        "-f",
-        "bestaudio[ext=webm]/bestaudio",
-        "--dump-single-json",
-        "--no-playlist",
-        "--no-warnings",
-        "--",
-        &valid_url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("yt-dlp の起動に失敗しました: {e}"))?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(RESOLVE_TIMEOUT_SECS),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| format!("YouTube ストリーム URL 取得がタイムアウトしました（{RESOLVE_TIMEOUT_SECS}秒）"))?
-    .map_err(|e| format!("yt-dlp の実行中にエラーが発生しました: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("不明なエラー")
-            .trim();
-        return Err(format!("YouTube ストリーム URL の取得に失敗しました: {detail}"));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let v: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("yt-dlp JSON パース失敗: {e}"))?;
-
-    let stream_url = v
-        .get("url")
-        .and_then(|x| x.as_str())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .ok_or_else(|| "YouTube の音声ストリーム URL を取得できませんでした".to_string())?
-        .to_string();
-
-    let mut headers = Vec::new();
-    if let Some(obj) = v.get("http_headers").and_then(|x| x.as_object()) {
-        for (k, val) in obj {
-            if let Some(s) = val.as_str() {
-                if !k.contains('\r') && !k.contains('\n') && !s.contains('\r') && !s.contains('\n') {
-                    headers.push((k.clone(), s.to_string()));
-                }
-            }
-        }
-    }
-
-    Ok(DirectStreamInfo {
-        url: stream_url,
-        headers,
-    })
-}
-
 /// Resolve both Track metadata and direct audio stream URL in a single yt-dlp invocation
-/// (used for direct single-video URL playback to avoid running yt-dlp twice).
+/// (used for direct single-video URL playback/queueing to avoid running yt-dlp twice).
 pub async fn resolve_single_youtube_video(
     ytdlp_path: &Path,
     raw_url: &str,
@@ -648,6 +576,15 @@ pub async fn resolve_single_youtube_video(
             headers,
         },
     ))
+}
+
+pub async fn resolve_direct_audio_stream(
+    ytdlp_path: &Path,
+    page_url: &str,
+) -> Result<DirectStreamInfo, String> {
+    resolve_single_youtube_video(ytdlp_path, page_url)
+        .await
+        .map(|(_, info)| info)
 }
 
 #[cfg(test)]

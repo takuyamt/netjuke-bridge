@@ -639,27 +639,15 @@ impl AudioEngine {
         let handle = tokio::spawn(async move {
             let mut used_cache = false;
             let (input_url, headers) = if let Some(ref page_url) = yt_page_url {
-                if allow_cache {
-                    if let Some(cached) = engine.yt_stream_cache.get(page_url) {
-                        used_cache = true;
-                        println!("[Perf] yt-dlp stream cache HIT");
-                        (cached.url, cached.headers)
-                    } else {
-                        match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
-                            Ok(info) => {
-                                engine.yt_stream_cache.put(page_url, info.clone());
-                                (info.url, info.headers)
-                            }
-                            Err(err) => {
-                                eprintln!("[yt-dlp] {err}");
-                                let mut guard = engine.inner.lock().unwrap();
-                                if guard.generation == gen {
-                                    guard.ffmpeg_ended = true;
-                                }
-                                return;
-                            }
-                        }
-                    }
+                let cached = if allow_cache {
+                    engine.yt_stream_cache.get(page_url)
+                } else {
+                    None
+                };
+                if let Some(info) = cached {
+                    used_cache = true;
+                    println!("[Perf] yt-dlp stream cache HIT");
+                    (info.url, info.headers)
                 } else {
                     match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
                         Ok(info) => {
