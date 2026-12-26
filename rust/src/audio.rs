@@ -53,6 +53,7 @@ pub struct PlayOptions {
 struct LiveClient {
     ip: String,
     bytes_sent: u64,
+    skipped_ticks: u64,
     tx: mpsc::Sender<Bytes>,
 }
 
@@ -132,6 +133,7 @@ struct PlayerInner {
     pause_requested_at: Option<Instant>,
     live_clients: HashMap<u64, LiveClient>,
     last_stream_client_ip: String,
+    last_backpressure_log_at: Option<Instant>,
 }
 
 pub struct PlayerSnapshot {
@@ -157,6 +159,7 @@ pub struct AudioEngine {
     silence_chunk: Bytes,
     max_pcm_buffer: usize,
     low_pcm_buffer: usize,
+    client_queue_chunks: usize,
 }
 
 impl AudioEngine {
@@ -164,6 +167,11 @@ impl AudioEngine {
         let silence_chunk = Bytes::from(vec![0u8; cfg.chunk_bytes]);
         let max_pcm_buffer = cfg.byte_rate * 2;
         let low_pcm_buffer = cfg.byte_rate / 2;
+        // Time-based backpressure limit (~0.2s of audio, independent of TICK_MS)
+        let client_queue_chunks = ((cfg.byte_rate as f64 * 0.2) / (cfg.chunk_bytes as f64))
+            .ceil()
+            .max(1.0) as usize
+            + 1;
         let init_norm_mode = cfg.norm_mode;
         let init_norm_target = cfg.norm_target_lufs;
 
@@ -192,12 +200,14 @@ impl AudioEngine {
                 pause_requested_at: None,
                 live_clients: HashMap::new(),
                 last_stream_client_ip: String::new(),
+                last_backpressure_log_at: None,
             }),
             buf_notify: Arc::new(Notify::new()),
             next_client_id: AtomicU64::new(1),
             silence_chunk,
             max_pcm_buffer,
             low_pcm_buffer,
+            client_queue_chunks,
         });
 
         Self::spawn_pacer(Arc::clone(&engine));
@@ -240,7 +250,7 @@ impl AudioEngine {
 
     pub fn register_client(&self, ip: String) -> (u64, mpsc::Receiver<Bytes>) {
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<Bytes>(64);
+        let (tx, rx) = mpsc::channel::<Bytes>(self.client_queue_chunks);
 
         let mut initial_bytes = 0u64;
         if self.cfg.prefill_bytes > 0 {
@@ -258,6 +268,7 @@ impl AudioEngine {
             LiveClient {
                 ip,
                 bytes_sent: initial_bytes,
+                skipped_ticks: 0,
                 tx,
             },
         );
@@ -834,6 +845,7 @@ impl AudioEngine {
                     }
 
                     let mut dead_ids = Vec::new();
+                    let mut backpressure_log: Option<(String, u64)> = None;
                     for (&id, client) in guard.live_clients.iter_mut() {
                         let to_send = if engine.cfg.stream_mode != DlnaStreamMode::Chunked {
                             if client.bytes_sent >= LIVE_CONTENT_LENGTH {
@@ -858,8 +870,24 @@ impl AudioEngine {
                                 dead_ids.push(id);
                             }
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                // Client stalled; drop chunk to keep live pacing
+                                // Client stalled; skip chunk to keep live pacing
+                                client.skipped_ticks += 1;
+                                backpressure_log = Some((client.ip.clone(), client.skipped_ticks));
                             }
+                        }
+                    }
+
+                    if let Some((ip, skipped)) = backpressure_log {
+                        let should_log = guard
+                            .last_backpressure_log_at
+                            .map(|t| t.elapsed() > Duration::from_secs(5))
+                            .unwrap_or(true);
+                        if should_log {
+                            guard.last_backpressure_log_at = Some(Instant::now());
+                            eprintln!(
+                                "[Backpressure] skipping write to {ip} (queue_cap={} chunks, skipped={skipped})",
+                                engine.client_queue_chunks
+                            );
                         }
                     }
 
