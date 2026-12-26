@@ -129,13 +129,15 @@ async fn main() {
     );
     println!("Web UI: http://localhost:{}/", cfg.http_port);
     println!(
-        "[Audio] MODE={}, SAMPLE_RATE={}, TICK_MS={}, CHUNK_BYTES={}, PREFILL_MS={} ({}B), FFMPEG={}, YTDLP={} (available={})",
+        "[Audio] MODE={}, SAMPLE_RATE={}, TICK_MS={}, CHUNK_BYTES={}, PREFILL_MS={} ({}B), NORM={} ({} LUFS), FFMPEG={}, YTDLP={} (available={})",
         cfg.stream_mode.as_str(),
         cfg.sample_rate,
         cfg.tick_ms,
         cfg.chunk_bytes,
         cfg.prefill_ms,
         cfg.prefill_bytes,
+        cfg.norm_mode.as_str(),
+        cfg.norm_target_lufs,
         cfg.ffmpeg_path.display(),
         cfg.ytdlp_path.display(),
         cfg.ytdlp_available
@@ -199,6 +201,8 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "elapsedSec": snap.elapsed_sec,
         "volume": snap.volume_pct,
         "shuffle": snap.shuffle,
+        "normMode": snap.norm_mode.as_str(),
+        "normTargetLufs": snap.norm_target_lufs,
         "queue": snap.queue,
         "queueCount": snap.queue_count,
         "automation": st.automation.get_status(),
@@ -391,11 +395,14 @@ async fn api_queue_clear(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ControlBody {
     action: Option<String>,
     volume: Option<f64>,
     shuffle: Option<bool>,
     nasne: Option<String>,
+    mode: Option<String>,
+    target_lufs: Option<f64>,
 }
 
 async fn api_control(
@@ -414,6 +421,13 @@ async fn api_control(
             }
         }
         Some("shuffle") => st.audio.set_shuffle(body.shuffle),
+        Some("norm_mode") => {
+            if let Some(m_str) = body.mode.as_deref() {
+                if let Some(mode) = crate::config::NormMode::parse_opt(m_str) {
+                    st.audio.set_norm_mode(mode, body.target_lufs);
+                }
+            }
+        }
         Some("shuffle_play") => {
             st.audio
                 .start_from_options(crate::audio::PlayOptions {
@@ -433,6 +447,8 @@ async fn api_control(
         "state": snap.state.as_str(),
         "volume": snap.volume_pct,
         "shuffle": snap.shuffle,
+        "normMode": snap.norm_mode.as_str(),
+        "normTargetLufs": snap.norm_target_lufs,
     }))
 }
 
