@@ -175,6 +175,13 @@
   button.active {
     background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 700;
   }
+  button.danger-outline {
+    color: var(--danger-text); border-color: var(--danger);
+    background: transparent;
+  }
+  button.danger-outline:hover:not(:disabled) {
+    background: var(--danger-soft); border-color: var(--danger);
+  }
   #playPauseBtn { padding: 8px 20px; font-size: 0.94rem; }
 
   .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.84rem; color: var(--muted); font-weight: 600; }
@@ -368,6 +375,7 @@
     </h1>
     <div class="header-right">
       <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
+      <button id="powerOffBtn" class="btn-sm danger-outline" onclick="powerOffNetjuke()" title="NAS-D55HD の電源OFF信号を送信">⏻ 電源OFF</button>
       <button id="themeBtn" class="btn-sm" onclick="toggleTheme()" title="ライト／ダーク切替">🌙 ダーク</button>
       <button class="btn-sm" onclick="openRemoModal()">⚙ Remo設定</button>
     </div>
@@ -673,7 +681,9 @@ async function pollStatus() {
       hint.style.display = 'block';
     }
 
-    updateAutoBanner(s.automation);
+    if (Date.now() >= powerOffBannerUntil) {
+      updateAutoBanner(s.automation);
+    }
     renderNowPlaying(s.state, s.currentTrack, s.elapsedSec);
     updateSaveCurrentYtButton(s.currentTrack);
     if (s.ytdlpAvailable === false && !ytUserMessageSet) {
@@ -1254,6 +1264,45 @@ async function startAutomation(skipPowerOn) {
     updateAutoBanner({ state: 'failed', message: res.error });
   }
   pollStatus();
+}
+
+let powerOffBannerUntil = 0;
+
+async function powerOffNetjuke() {
+  const connected = Boolean(currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0);
+  const msg = connected
+    ? '再生を停止し、NAS-D55HD の電源を OFF にしますか？'
+    : 'NAS-D55HD は現在未接続です。電源ボタン（トグル式）を送信すると、すでに OFF の場合は電源が ON になります。送信しますか？';
+  if (!confirm(msg)) return;
+
+  const btn = document.getElementById('powerOffBtn');
+  if (btn) btn.disabled = true;
+  statusSeq += 1;
+  try {
+    if (currentStatus && currentStatus.automation && currentStatus.automation.state === 'running') {
+      await api('/api/automation/cancel', 'POST');
+    }
+    if (currentStatus) {
+      currentStatus.state = 'stopped';
+      currentStatus.currentTrack = null;
+      currentStatus.elapsedSec = 0;
+      renderNowPlaying('stopped', null, 0);
+    }
+    await api('/api/control', 'POST', { action: 'stop' });
+    const res = await api('/api/remo/test', 'POST', { key: 'power' });
+    powerOffBannerUntil = Date.now() + 4000;
+    if (res && res.ok) {
+      updateAutoBanner({ state: 'succeeded', message: 'NAS-D55HD へ電源OFF信号を送信しました', finishedAt: powerOffBannerUntil });
+    } else {
+      updateAutoBanner({ state: 'failed', message: `電源OFF送信に失敗しました: ${(res && res.error) || '不明なエラー'}`, finishedAt: powerOffBannerUntil });
+    }
+  } catch (e) {
+    powerOffBannerUntil = Date.now() + 4000;
+    updateAutoBanner({ state: 'failed', message: `電源OFF送信に失敗しました: ${e.message}`, finishedAt: powerOffBannerUntil });
+  } finally {
+    if (btn) btn.disabled = false;
+    pollStatus();
+  }
 }
 
 async function cancelAutomation() {
