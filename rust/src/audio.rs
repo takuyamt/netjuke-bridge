@@ -15,7 +15,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::{AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH};
 use crate::nasne::{get_all_tracks, CatalogMap, Track};
-use crate::youtube::{resolve_direct_audio_stream, YoutubeStreamCache, YOUTUBE_URL_PREFIX};
+use crate::youtube::{resolve_single_youtube_video, YoutubeStreamCache, YOUTUBE_URL_PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerState {
@@ -142,6 +142,7 @@ struct PlayerInner {
     dither_rng: DitherRng,
     shuffle: bool,
     norm_mode: NormMode,
+    active_track_norm_mode: NormMode,
     norm_target_lufs: f64,
     elapsed_bytes: u64,
     generation: u64,
@@ -216,6 +217,7 @@ impl AudioEngine {
                 dither_rng: DitherRng::new(0x5eed_cafe_beef_1234),
                 shuffle: false,
                 norm_mode: init_norm_mode,
+                active_track_norm_mode: init_norm_mode,
                 norm_target_lufs: init_norm_target,
                 elapsed_bytes: 0,
                 generation: 0,
@@ -333,6 +335,7 @@ impl AudioEngine {
             guard.ffmpeg_ended = false;
             guard.current_track = Some(track.clone());
             guard.state = PlayerState::Playing;
+            guard.active_track_norm_mode = guard.norm_mode;
             guard.elapsed_bytes = 0;
             guard.play_requested_at = Some(Instant::now());
             guard.first_pcm_logged = false;
@@ -357,9 +360,10 @@ impl AudioEngine {
         let cache = Arc::clone(&self.yt_stream_cache);
         let ytdlp_path = self.cfg.ytdlp_path.clone();
         tokio::spawn(async move {
-            match resolve_direct_audio_stream(&ytdlp_path, &page_url).await {
-                Ok(info) => {
-                    cache.put(&page_url, info);
+            match resolve_single_youtube_video(&ytdlp_path, &page_url).await {
+                Ok((track, info)) => {
+                    let alias = track.url.strip_prefix(YOUTUBE_URL_PREFIX);
+                    cache.put_with_aliases(&page_url, alias, info);
                     println!("[yt-dlp] Prefetched stream URL: {page_url}");
                 }
                 Err(err) => {
@@ -653,12 +657,15 @@ impl AudioEngine {
         let ffmpeg_path = self.cfg.ffmpeg_path.clone();
         let ytdlp_path = self.cfg.ytdlp_path.clone();
         let (norm_mode, norm_target_lufs) = {
-            let guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap();
             let mode = if allow_norm {
                 guard.norm_mode
             } else {
                 NormMode::Off
             };
+            if guard.generation == gen {
+                guard.active_track_norm_mode = mode;
+            }
             (mode, guard.norm_target_lufs)
         };
 
@@ -675,9 +682,12 @@ impl AudioEngine {
                     println!("[Perf] yt-dlp stream cache HIT");
                     (info.url, info.headers)
                 } else {
-                    match resolve_direct_audio_stream(&ytdlp_path, page_url).await {
-                        Ok(info) => {
-                            engine.yt_stream_cache.put(page_url, info.clone());
+                    match resolve_single_youtube_video(&ytdlp_path, page_url).await {
+                        Ok((resolved_track, info)) => {
+                            let alias = resolved_track.url.strip_prefix(YOUTUBE_URL_PREFIX);
+                            engine
+                                .yt_stream_cache
+                                .put_with_aliases(page_url, alias, info.clone());
                             (info.url, info.headers)
                         }
                         Err(err) => {
@@ -875,13 +885,14 @@ impl AudioEngine {
                     let mut wrote_audio = false;
 
                     if guard.state == PlayerState::Playing {
+                        let active_norm = guard.active_track_norm_mode;
                         let intro_gain = intro_soft_start_gain(
                             guard.elapsed_bytes,
                             engine.cfg.byte_rate,
-                            guard.norm_mode,
+                            active_norm,
                         );
                         let target_gain = volume_pct_to_gain(guard.volume_pct) * intro_gain;
-                        let start_gain = if guard.elapsed_bytes == 0 && guard.norm_mode != NormMode::Off {
+                        let start_gain = if guard.elapsed_bytes == 0 && active_norm != NormMode::Off {
                             target_gain
                         } else {
                             guard.last_applied_gain
@@ -1104,7 +1115,7 @@ mod tests {
         let mut min_s = i16::MAX;
         let mut max_s = i16::MIN;
         let mut sum: i64 = 0;
-        for chunk in out.chunks_exact(2) {
+        for chunk in out.as_chunks::<2>().0 {
             let v = i16::from_be_bytes([chunk[0], chunk[1]]);
             min_s = min_s.min(v);
             max_s = max_s.max(v);

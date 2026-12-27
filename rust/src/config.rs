@@ -1,5 +1,8 @@
+use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+
+use serde::Serialize;
 
 pub const UDN: &str = "uuid:a1b2c3d4-5555-4444-8888-001122334466";
 pub const FRIENDLY_NAME: &str = "Netjuke-Bridge";
@@ -207,7 +210,7 @@ fn resolve_tick_ms(byte_rate: usize) -> u64 {
         if let Ok(raw) = raw_str.parse::<u64>() {
             if (10..=200).contains(&raw) {
                 let num = byte_rate * (raw as usize);
-                if num % 1000 == 0 && (num / 1000) % FRAME_BYTES == 0 {
+                if num.is_multiple_of(1000) && (num / 1000).is_multiple_of(FRAME_BYTES) {
                     return raw;
                 }
                 eprintln!("[Audio] Invalid TICK_MS={raw} (not 4B-aligned), falling back to 20ms");
@@ -333,4 +336,26 @@ fn resolve_youtube_bookmarks_path() -> PathBuf {
         return parent.to_path_buf();
     }
     local.to_path_buf()
+}
+
+/// Atomically serialize `value` as pretty JSON and write it to `path`,
+/// falling back to direct overwrite on Windows permission/sharing errors (OS error 5 / 32).
+pub fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let mut content = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    content.push('\n');
+    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    fs::write(&tmp_path, &content).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.raw_os_error() == Some(5)
+            || err.raw_os_error() == Some(32)
+        {
+            fs::write(path, &content).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&tmp_path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.to_string());
+        }
+    }
+    Ok(())
 }
