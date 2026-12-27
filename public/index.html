@@ -193,8 +193,25 @@
   #playPauseBtn { padding: 8px 20px; font-size: 0.94rem; }
 
   .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.84rem; color: var(--muted); font-weight: 600; }
-  .hw-vol-wrap { display: inline-flex; align-items: center; gap: 5px; font-size: 0.8rem; color: var(--muted); font-weight: 600; }
-  .hw-vol-wrap button { min-width: 34px; padding: 5px 8px; font-size: 0.88rem; }
+  .hw-vol-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding-top: 10px; border-top: 1px solid var(--border-subtle);
+  }
+  .hw-vol-btn {
+    height: 44px; min-width: 56px; padding: 0 14px;
+    font-size: 1.2rem; font-weight: 700; border-radius: 8px;
+    flex-shrink: 0;
+  }
+  .hw-vol-label {
+    font-size: 0.8rem; font-weight: 600; color: var(--muted);
+    padding: 0 4px; flex-shrink: 0; user-select: none;
+  }
+  .hw-vol-spacer { flex: 1; }
+  .hw-mute-btn {
+    height: 44px; padding: 0 14px;
+    font-size: 0.82rem; font-weight: 600; border-radius: 8px;
+    color: var(--muted); background: transparent; flex-shrink: 0;
+  }
   input[type="range"] { accent-color: var(--accent); width: 120px; cursor: pointer; }
 
   .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
@@ -452,12 +469,13 @@
         <input id="volSlider" type="range" min="0" max="100" value="100" oninput="setVol(this.value)" />
         <span id="volVal" style="min-width:92px;text-align:right;font-variant-numeric:tabular-nums;">100% (0.0dB)</span>
       </div>
-      <div class="hw-vol-wrap" title="NAS-D55HD 本体の音量（Nature Remo 2 経由・Remo設定で学習）">
-        <span>本体</span>
-        <button id="hwVolDownBtn" class="btn-sm" onclick="sendHwVolume('vol_down')" title="本体音量を下げる（Remo設定で vol_down を学習）" disabled>−</button>
-        <button id="hwVolUpBtn" class="btn-sm" onclick="sendHwVolume('vol_up')" title="本体音量を上げる（Remo設定で vol_up を学習）" disabled>＋</button>
-        <button id="hwMuteBtn" class="btn-sm" onclick="sendHwVolume('mute')" title="本体消音（Remo設定で mute を学習）" disabled>🔇</button>
-      </div>
+    </div>
+    <div class="hw-vol-bar" title="NAS-D55HD 本体の音量（Nature Remo 2 経由・Remo設定で学習）">
+      <button id="hwVolDownBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_down')" title="本体音量を下げる（Remo設定で vol_down を学習）" disabled>−</button>
+      <span class="hw-vol-label">本体音量</span>
+      <button id="hwVolUpBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_up')" title="本体音量を上げる（Remo設定で vol_up を学習）" disabled>＋</button>
+      <div class="hw-vol-spacer"></div>
+      <button id="hwMuteBtn" class="hw-mute-btn" onclick="sendHwVolume('mute')" title="本体消音（Remo設定で mute を学習）" disabled>🔇 消音</button>
     </div>
     <div class="queue-bar">
       <span id="queueInfo">キュー: 0 曲</span>
