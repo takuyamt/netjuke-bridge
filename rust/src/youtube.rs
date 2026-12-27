@@ -315,32 +315,79 @@ pub fn make_bookmark_from_tracks(
     }
 }
 
+fn is_allowed_youtube_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "youtu.be" || h == "youtube.com" || h.ends_with(".youtube.com")
+}
+
+/// Extract the first valid YouTube URL embedded in share text
+/// (e.g. "動画タイトル https://youtu.be/xxxx?si=yyyy" from Android/iOS Share Sheet).
+pub fn extract_youtube_url_from_text(raw: &str) -> Option<String> {
+    let mut search_from = 0;
+    while search_from < raw.len() {
+        let rest = &raw[search_from..];
+        let next_pos = match (rest.find("https://"), rest.find("http://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = search_from + next_pos;
+        let tail = &raw[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '「' | '」' | '【' | '】' | '（' | '）'))
+            .unwrap_or(tail.len());
+        let candidate = tail[..end].trim_end_matches(|c: char| {
+            matches!(c, ')' | ']' | ',' | '.' | ';' | '!' | '?' | '。' | '、')
+        });
+        if let Ok(parsed) = reqwest::Url::parse(candidate) {
+            if (parsed.scheme() == "http" || parsed.scheme() == "https")
+                && parsed.host_str().map(is_allowed_youtube_host).unwrap_or(false)
+            {
+                return Some(parsed.to_string());
+            }
+        }
+        search_from = start + end.max(1);
+    }
+    None
+}
+
 pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("YouTube の URL を入力してください".to_string());
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "URL の形式が正しくありません（https://www.youtube.com/... 等を指定してください）".to_string())?;
 
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err("http または https の URL のみ指定できます".to_string());
+    if !trimmed.chars().any(char::is_whitespace) {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if parsed.scheme() == "http" || parsed.scheme() == "https" {
+                let allowed = parsed
+                    .host_str()
+                    .map(is_allowed_youtube_host)
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(
+                        "YouTube（youtube.com / youtu.be / music.youtube.com）の URL のみ対応しています"
+                            .to_string(),
+                    );
+                }
+                return Ok(parsed.to_string());
+            }
+            if let Some(extracted) = extract_youtube_url_from_text(trimmed) {
+                return Ok(extracted);
+            }
+            return Err("http または https の URL のみ指定できます".to_string());
+        }
     }
 
-    let host = parsed
-        .host_str()
-        .map(|h| h.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let allowed = host == "youtu.be"
-        || host == "youtube.com"
-        || host.ends_with(".youtube.com");
-
-    if !allowed {
-        return Err("YouTube（youtube.com / youtu.be / music.youtube.com）の URL のみ対応しています".to_string());
+    if let Some(extracted) = extract_youtube_url_from_text(trimmed) {
+        return Ok(extracted);
     }
 
-    Ok(parsed.to_string())
+    Err(
+        "URL の形式が正しくありません（https://www.youtube.com/... 等を指定してください）"
+            .to_string(),
+    )
 }
 
 pub fn format_duration_sec(sec: Option<f64>) -> String {
@@ -521,6 +568,45 @@ pub async fn resolve_youtube_tracks(ytdlp_path: &Path, raw_url: &str) -> Result<
     Ok(tracks)
 }
 
+pub async fn search_youtube_tracks(
+    ytdlp_path: &Path,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<Track>, String> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err("検索キーワードを入力してください".to_string());
+    }
+    let count = limit.clamp(1, 20);
+    let search_spec = format!("ytsearch{count}:{query}");
+    let stdout = run_ytdlp(
+        ytdlp_path,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--",
+            &search_spec,
+        ],
+    )
+    .await?;
+
+    let tracks: Vec<Track> = parse_ytdlp_json_lines(&stdout, "")
+        .into_iter()
+        .filter(|t| {
+            t.url
+                .strip_prefix(YOUTUBE_URL_PREFIX)
+                .map(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or(false)
+        })
+        .collect();
+    if tracks.is_empty() {
+        return Err("該当する YouTube 動画が見つかりませんでした".to_string());
+    }
+
+    Ok(tracks)
+}
+
 #[derive(Debug, Clone)]
 pub struct DirectStreamInfo {
     pub url: String,
@@ -601,6 +687,21 @@ mod tests {
         assert!(validate_youtube_url("--exec=calc").is_err());
         assert!(validate_youtube_url("https://evil-youtube.com/watch?v=1").is_err());
         assert!(validate_youtube_url("https://example.com/foo").is_err());
+
+        // Share text from Android / iOS YouTube app
+        assert_eq!(
+            validate_youtube_url("おすすめの曲 https://youtu.be/dQw4w9WgXcQ?si=abc123").unwrap(),
+            "https://youtu.be/dQw4w9WgXcQ?si=abc123"
+        );
+        assert_eq!(
+            validate_youtube_url("Title\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ\n").unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            validate_youtube_url("「テスト」https://youtu.be/dQw4w9WgXcQ。").unwrap(),
+            "https://youtu.be/dQw4w9WgXcQ"
+        );
+        assert!(validate_youtube_url("Check https://example.com/not-yt").is_err());
     }
 
     #[test]

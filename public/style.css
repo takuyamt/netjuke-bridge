@@ -382,6 +382,24 @@
   .btn-danger-sm { color: var(--danger-text); border-color: var(--danger); background: var(--danger-soft); }
   .btn-danger-sm:hover { opacity: 0.88; }
 
+  .yt-share-guide {
+    margin-top: 14px; padding: 10px 12px;
+    background: var(--panel2); border: 1px solid var(--border-subtle); border-radius: 8px;
+    font-size: 0.82rem; color: var(--muted);
+  }
+  .yt-share-guide summary {
+    cursor: pointer; font-weight: 600; color: var(--accent); user-select: none;
+  }
+  .yt-share-guide-body { margin-top: 8px; line-height: 1.55; }
+  .yt-share-guide-body p { margin: 4px 0; }
+  .yt-share-guide-body ul { margin: 6px 0 0 18px; padding: 0; }
+  .yt-share-guide-body li { margin-bottom: 4px; }
+  .yt-share-guide-body code {
+    background: var(--panel); border: 1px solid var(--border-subtle);
+    border-radius: 4px; padding: 1px 5px; font-size: 0.78rem; color: var(--text);
+    word-break: break-all;
+  }
+
   @media (max-width: 640px) {
     .now-playing { position: static; }
     .vol-wrap { width: 100%; margin-left: 0; margin-top: 4px; justify-content: flex-end; }
