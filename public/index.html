@@ -784,6 +784,15 @@ async function pollStatus() {
     if (!ytLoadingPlayTitle) {
       renderNowPlaying(s.state, s.currentTrack, s.elapsedSec, Boolean(s.buffering));
     }
+    if (s.currentTrack) {
+      if (s.currentTrack.format === 'YOUTUBE' && typeof s.currentTrack.url === 'string' && s.currentTrack.url.startsWith('yt:')) {
+        const pageUrl = s.currentTrack.url.slice(3);
+        const bmIdx = youtubeBookmarks.findIndex(b => b.url === pageUrl);
+        lastPlayedYoutube = { url: pageUrl, title: s.currentTrack.title || 'YouTube', bmIdx };
+      } else {
+        lastPlayedYoutube = null;
+      }
+    }
     updateSaveCurrentYtButton(s.currentTrack);
     if (s.ytdlpAvailable === false && !ytUserMessageSet) {
       setYtStatus('※ yt-dlp が見つかりません（winget install yt-dlp.yt-dlp または yt-dlp.exe を配置してください）', '');
@@ -1019,7 +1028,11 @@ async function togglePlayPause() {
   if (!currentStatus) return;
   if (currentStatus.state === 'playing') await ctrl('pause');
   else if (currentStatus.state === 'paused') await ctrl('resume');
-  else if (currentTracks.length > 0) await playFromList(0);
+  else if (lastPlayedYoutube) {
+    await playYoutube(lastPlayedYoutube.url, lastPlayedYoutube.bmIdx, lastPlayedYoutube.title);
+  } else if (localStorage.getItem('netjuke_source_tab') !== 'youtube' && currentTracks.length > 0) {
+    await playFromList(0);
+  }
 }
 
 async function shufflePlay() {
@@ -1077,6 +1090,7 @@ let ytLoadingIdx = -1;
 let ytSettlingIdx = -1;
 let ytAutoBootPending = false;
 let ytAutoBootTitle = '';
+let lastPlayedYoutube = null;
 let ytLoadingAction = '';
 let ytLoadingPlayTitle = '';
 let youtubeBookmarks = [];
@@ -1220,6 +1234,7 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
     });
     if (res.ok) {
       const title = res.currentTrack ? res.currentTrack.title : 'YouTube';
+      lastPlayedYoutube = { url, title, bmIdx };
       const extra = res.count > 1 ? `（他 ${res.count - 1} 曲をキューへ追加）` : '';
       const prefix = res.autoBoot ? '自動起動を開始: ' : '再生開始: ';
       setYtStatus(`${prefix}${title}${extra}`, 'ok');
