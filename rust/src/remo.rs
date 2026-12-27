@@ -38,7 +38,18 @@ fn default_token_env() -> String {
 
 fn default_signal_ids() -> HashMap<String, String> {
     let mut m = HashMap::new();
-    for k in ["power", "home_network", "up", "down", "enter", "back", "play"] {
+    for k in [
+        "power",
+        "home_network",
+        "up",
+        "down",
+        "enter",
+        "back",
+        "play",
+        "vol_up",
+        "vol_down",
+        "mute",
+    ] {
         m.insert(k.to_string(), String::new());
     }
     m

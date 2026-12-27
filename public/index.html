@@ -193,6 +193,8 @@
   #playPauseBtn { padding: 8px 20px; font-size: 0.94rem; }
 
   .vol-wrap { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.84rem; color: var(--muted); font-weight: 600; }
+  .hw-vol-wrap { display: inline-flex; align-items: center; gap: 5px; font-size: 0.8rem; color: var(--muted); font-weight: 600; }
+  .hw-vol-wrap button { min-width: 34px; padding: 5px 8px; font-size: 0.88rem; }
   input[type="range"] { accent-color: var(--accent); width: 120px; cursor: pointer; }
 
   .search-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
@@ -449,6 +451,12 @@
         <span>🔊</span>
         <input id="volSlider" type="range" min="0" max="100" value="100" oninput="setVol(this.value)" />
         <span id="volVal" style="min-width:92px;text-align:right;font-variant-numeric:tabular-nums;">100% (0.0dB)</span>
+      </div>
+      <div class="hw-vol-wrap" title="NAS-D55HD 本体の音量（Nature Remo 2 経由・Remo設定で学習）">
+        <span>本体</span>
+        <button id="hwVolDownBtn" class="btn-sm" onclick="sendHwVolume('vol_down')" title="本体音量を下げる（Remo設定で vol_down を学習）" disabled>−</button>
+        <button id="hwVolUpBtn" class="btn-sm" onclick="sendHwVolume('vol_up')" title="本体音量を上げる（Remo設定で vol_up を学習）" disabled>＋</button>
+        <button id="hwMuteBtn" class="btn-sm" onclick="sendHwVolume('mute')" title="本体消音（Remo設定で mute を学習）" disabled>🔇</button>
       </div>
     </div>
     <div class="queue-bar">
@@ -811,6 +819,7 @@ async function pollStatus() {
       const opt = normSel.querySelector('option[value="loudnorm"]');
       if (opt) opt.textContent = `標準 (loudnorm ${s.normTargetLufs}LUFS)`;
     }
+    updateHwVolumeButtons(s.remoVolKeys);
 
     const qPreview = s.queue.slice(0, 3).map(t => t.title).join(' → ');
     document.getElementById('queueInfo').textContent = `キュー: ${s.queueCount} 曲${qPreview ? ' (' + qPreview + ')' : ''}`;
@@ -1070,6 +1079,66 @@ function fmtVolLabel(v) {
   if (pct >= 100) return '100% (0.0dB)';
   const db = -48.0 * (1 - pct / 100);
   return `${pct}% (${db.toFixed(1)}dB)`;
+}
+
+const HW_VOL_MIN_INTERVAL_MS = 180;
+const hwVolQueue = [];
+let hwVolSending = false;
+let hwVolLastSentAt = 0;
+
+function updateHwVolumeButtons(volKeys) {
+  const k = volKeys || {};
+  const downBtn = document.getElementById('hwVolDownBtn');
+  const upBtn = document.getElementById('hwVolUpBtn');
+  const muteBtn = document.getElementById('hwMuteBtn');
+  if (downBtn) downBtn.disabled = !k.volDown;
+  if (upBtn) upBtn.disabled = !k.volUp;
+  if (muteBtn) muteBtn.disabled = !k.mute;
+}
+
+function sendHwVolume(key) {
+  const btnId = key === 'vol_up' ? 'hwVolUpBtn' : (key === 'vol_down' ? 'hwVolDownBtn' : 'hwMuteBtn');
+  const btn = document.getElementById(btnId);
+  if (btn) {
+    btn.classList.add('active');
+    setTimeout(() => btn.classList.remove('active'), 160);
+  }
+  hwVolQueue.push(key);
+  drainHwVolumeQueue();
+}
+
+async function drainHwVolumeQueue() {
+  if (hwVolSending) return;
+  hwVolSending = true;
+  try {
+    while (hwVolQueue.length > 0) {
+      const elapsed = Date.now() - hwVolLastSentAt;
+      if (elapsed < HW_VOL_MIN_INTERVAL_MS) {
+        await new Promise(r => setTimeout(r, HW_VOL_MIN_INTERVAL_MS - elapsed));
+      }
+      const key = hwVolQueue.shift();
+      hwVolLastSentAt = Date.now();
+      const res = await api('/api/remo/test', 'POST', { key });
+      if (!res || !res.ok) {
+        powerOffBannerUntil = Date.now() + 4000;
+        updateAutoBanner({
+          state: 'failed',
+          message: `本体音量送信に失敗しました (${key}): ${(res && res.error) || '不明なエラー'}`,
+          finishedAt: powerOffBannerUntil,
+        });
+      }
+    }
+  } catch (e) {
+    hwVolQueue.length = 0;
+    powerOffBannerUntil = Date.now() + 4000;
+    updateAutoBanner({
+      state: 'failed',
+      message: `本体音量送信エラー: ${e.message || e}`,
+      finishedAt: powerOffBannerUntil,
+    });
+  } finally {
+    hwVolSending = false;
+  }
 }
 
 let volTimer = null;
@@ -1369,6 +1438,9 @@ const REMO_KEY_LABELS = [
   { key: 'back', label: '戻る (back)', required: true },
   { key: 'play', label: '再生 (play・任意)', required: false },
   { key: 'up', label: '上キー (up・任意)', required: false },
+  { key: 'vol_up', label: '本体音量＋ (vol_up・任意)', required: false },
+  { key: 'vol_down', label: '本体音量− (vol_down・任意)', required: false },
+  { key: 'mute', label: '本体ミュート (mute・任意)', required: false },
 ];
 
 let suggestedNetjukeIp = '';
