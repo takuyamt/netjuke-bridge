@@ -16,8 +16,7 @@ pub enum DlnaEvent {
     Description { ip: String },
     Browse { ip: String, object_id: String, browse_flag: String },
     StreamConnected { ip: String },
-    #[allow(dead_code)]
-    SsdpMSearch { ip: String, st: String },
+    SsdpMSearch { ip: String },
 }
 
 fn nts_targets() -> Vec<(&'static str, String)> {
@@ -110,7 +109,6 @@ pub fn spawn_ssdp(cfg: Arc<AppConfig>, dlna_tx: broadcast::Sender<DlnaEvent>) {
 
             let _ = dlna_tx.send(DlnaEvent::SsdpMSearch {
                 ip: rinfo.ip().to_string(),
-                st: st.clone(),
             });
 
             let date_str = httpdate::fmt_http_date(SystemTime::now());

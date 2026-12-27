@@ -598,7 +598,7 @@
     </div>
     <div class="form-row">
       <label for="serverSearchDir">サーバー探索方向</label>
-      <select id="serverSearchDir">
+      <select id="serverSearchDir" onchange="onRemoModeChange()">
         <option value="up">逆順（下から・upキー優先）</option>
         <option value="down">通常（上から・downキー）</option>
       </select>
@@ -669,7 +669,15 @@ async function api(path, method='GET', body=null) {
     opts.body = JSON.stringify(body);
   }
   const r = await fetch(path, opts);
-  return r.json();
+  const text = await r.text();
+  if (!text) {
+    return r.ok ? { ok: true } : { ok: false, error: `HTTP ${r.status}` };
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error: `HTTP ${r.status}: 不正なレスポンス` };
+  }
 }
 
 let statusSeq = 0;
@@ -1623,13 +1631,17 @@ function renderRemoKeyGrid(cfg, modeOverride) {
   }
   const learned = new Set((cfg && cfg.learnedKeys) || []);
   const cloudIds = (cfg && cfg.cloud && cfg.cloud.signalIds) || {};
+  const dirEl = document.getElementById('serverSearchDir');
+  const searchDir = (dirEl && dirEl.value) || (cfg && cfg.netjuke && cfg.netjuke.serverSearchDirection) || 'up';
   const grid = document.getElementById('remoKeyGrid');
   grid.innerHTML = REMO_KEY_LABELS.map(item => {
+    const isRequired = item.key === 'up' ? searchDir !== 'down' : item.required;
+    const label = item.key === 'up' ? (isRequired ? '上キー (up)' : '上キー (up・任意)') : item.label;
     const isOk = isCloud ? Boolean(cloudIds[item.key]) : learned.has(item.key);
-    const statusLabel = isOk ? (isCloud ? 'ID設定済' : '学習済') : (item.required ? '未設定(必須)' : '未設定');
+    const statusLabel = isOk ? (isCloud ? 'ID設定済' : '学習済') : (isRequired ? '未設定(必須)' : '未設定');
     return `
       <div class="key-row">
-        <span class="key-name">${esc(item.label)}</span>
+        <span class="key-name">${esc(label)}</span>
         <span class="key-badge ${isOk ? 'ok' : ''}">${statusLabel}</span>
         ${isCloud ? '' : `<button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
         <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>

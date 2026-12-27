@@ -1,8 +1,14 @@
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
+
+/// Lock a `Mutex`, recovering the inner value if a previous holder panicked.
+pub fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const UDN: &str = "uuid:a1b2c3d4-5555-4444-8888-001122334466";
 pub const FRIENDLY_NAME: &str = "Netjuke-Bridge";
@@ -77,6 +83,7 @@ pub struct AppConfig {
     pub ytdlp_available: bool,
     pub remo_config_path: PathBuf,
     pub youtube_bookmarks_path: PathBuf,
+    pub yt_warmup_interval_mins: u64,
     pub disable_ssdp: bool,
 }
 
@@ -148,8 +155,13 @@ impl AppConfig {
         let local_ip = detect_local_ip();
         let ffmpeg_path = resolve_ffmpeg_path();
         let (ytdlp_path, ytdlp_available) = resolve_ytdlp_path();
-        let remo_config_path = resolve_remo_config_path();
-        let youtube_bookmarks_path = resolve_youtube_bookmarks_path();
+        let remo_config_path = resolve_data_file_path("REMO_CONFIG_PATH", "remo-config.json");
+        let youtube_bookmarks_path =
+            resolve_data_file_path("YOUTUBE_BOOKMARKS_PATH", "youtube-bookmarks.json");
+        let yt_warmup_interval_mins = std::env::var("YT_WARMUP_INTERVAL_MINS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(180); // Default: 3 hours (0 = startup once only)
         let disable_ssdp = std::env::var("DISABLE_SSDP")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -171,6 +183,7 @@ impl AppConfig {
             ytdlp_available,
             remo_config_path,
             youtube_bookmarks_path,
+            yt_warmup_interval_mins,
             disable_ssdp,
         }
     }
@@ -302,38 +315,20 @@ fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_remo_config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("REMO_CONFIG_PATH") {
+fn resolve_data_file_path(env_key: &str, file_name: &str) -> PathBuf {
+    if let Ok(p) = std::env::var(env_key) {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    let local = Path::new("remo-config.json");
+    let local = Path::new(file_name);
     if local.exists() {
         return local.to_path_buf();
     }
-    let parent = Path::new("../remo-config.json");
+    let parent = Path::new("..").join(file_name);
     if parent.exists() {
-        return parent.to_path_buf();
-    }
-    local.to_path_buf()
-}
-
-fn resolve_youtube_bookmarks_path() -> PathBuf {
-    if let Ok(p) = std::env::var("YOUTUBE_BOOKMARKS_PATH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    let local = Path::new("youtube-bookmarks.json");
-    if local.exists() {
-        return local.to_path_buf();
-    }
-    let parent = Path::new("../youtube-bookmarks.json");
-    if parent.exists() {
-        return parent.to_path_buf();
+        return parent;
     }
     local.to_path_buf()
 }
