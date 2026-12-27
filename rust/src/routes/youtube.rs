@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
@@ -16,6 +16,7 @@ use crate::youtube;
 #[serde(rename_all = "camelCase")]
 pub struct YoutubePlayBody {
     url: Option<String>,
+    text: Option<String>,
     #[serde(default)]
     auto_boot: bool,
     #[serde(default)]
@@ -62,7 +63,12 @@ pub async fn api_youtube_play(
     State(st): State<Arc<AppState>>,
     Json(body): Json<YoutubePlayBody>,
 ) -> (StatusCode, Json<Value>) {
-    let raw_url = body.url.as_deref().unwrap_or("");
+    let raw_url = body
+        .url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(body.text.as_deref())
+        .unwrap_or("");
     let tracks = match resolve_youtube_input_tracks(&st, raw_url).await {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -118,13 +124,19 @@ pub async fn api_youtube_play(
 #[derive(Deserialize)]
 pub struct YoutubeQueueBody {
     url: Option<String>,
+    text: Option<String>,
 }
 
 pub async fn api_youtube_queue(
     State(st): State<Arc<AppState>>,
     Json(body): Json<YoutubeQueueBody>,
 ) -> (StatusCode, Json<Value>) {
-    let raw_url = body.url.as_deref().unwrap_or("");
+    let raw_url = body
+        .url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(body.text.as_deref())
+        .unwrap_or("");
     let tracks = match resolve_youtube_input_tracks(&st, raw_url).await {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -142,6 +154,27 @@ pub async fn api_youtube_queue(
             "queueCount": queue_count,
         })),
     )
+}
+
+#[derive(Deserialize)]
+pub struct YoutubeSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn api_youtube_search(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<YoutubeSearchQuery>,
+) -> (StatusCode, Json<Value>) {
+    let query = q.q.as_deref().unwrap_or("").trim();
+    let limit = q.limit.unwrap_or(10);
+    match youtube::search_youtube_tracks(&st.cfg.ytdlp_path, query, limit).await {
+        Ok(results) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "query": query, "results": results })),
+        ),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
 }
 
 pub async fn api_youtube_bookmarks_get(State(st): State<Arc<AppState>>) -> Json<Value> {

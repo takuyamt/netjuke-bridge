@@ -152,7 +152,8 @@
     <div class="card">
       <div class="yt-bar">
         <span class="yt-tag">▶ YouTube</span>
-        <input id="ytUrlInput" type="text" placeholder="YouTube の動画・プレイリスト URL を貼り付け (youtube.com / youtu.be)..." onkeydown="if(event.key==='Enter') playYoutube()" />
+        <input id="ytUrlInput" type="text" placeholder="曲名・キーワードで検索、または YouTube URL を貼り付け..." onkeydown="if(event.key==='Enter') onYoutubeInputSubmit()" />
+        <button id="ytSearchBtn" onclick="searchYoutube()">🔍 検索</button>
         <button id="ytPlayBtn" class="primary" onclick="playYoutube()">▶ 再生</button>
         <button id="ytQueueBtn" onclick="queueYoutube()">+キュー</button>
         <button id="ytBookmarkBtn" onclick="addYoutubeBookmark()">★ 保存</button>
@@ -162,11 +163,31 @@
       </div>
       <div id="ytStatus" class="yt-status"></div>
 
+      <div id="ytSearchSection" style="display:none;">
+        <div class="bm-header">
+          <span id="ytSearchHeader">🔍 検索結果</span>
+          <button class="btn-sm" onclick="clearYoutubeSearch()">✕ 閉じる</button>
+        </div>
+        <div id="ytSearchList" class="track-list"></div>
+      </div>
+
       <div class="bm-header">
         <span>★ ブックマーク</span>
         <button id="ytSaveCurrentBtn" class="btn-sm" style="display:none;" onclick="bookmarkCurrentYoutube()">★ 再生中の YouTube を保存</button>
       </div>
       <div id="ytBookmarkList" class="track-list"></div>
+
+      <details class="yt-share-guide">
+        <summary>📱 スマホの「共有」メニューから直接再生する設定（iOS / Android）</summary>
+        <div class="yt-share-guide-body">
+          <p>YouTube アプリの「共有」からコピペなしで直接再生できます（タイトル＋URL の共有テキストをそのまま送信可能）。</p>
+          <p><b>送信先 URL:</b> <code id="ytShortcutEndpoint">http://192.168.11.53:49200/api/youtube/play</code></p>
+          <ul>
+            <li><b>iOS（標準「ショートカット」アプリ）:</b> 新規作成 →「共有シートに表示」を ON（URL / テキスト）→「URL の内容を取得」で <code>POST</code> / 本文 <code>JSON</code> に <code>url</code>＝<code>ショートカットの入力</code>（任意で <code>autoBoot</code>＝<code>true</code>）を設定。</li>
+            <li><b>Android（無料アプリ「HTTP Shortcuts」）:</b> 新規ショートカット → <code>POST</code> / Content-Type <code>application/json</code> / 本文 <code>{"url":"{share_text}"}</code> → 共有テキスト受け取りを ON に設定。</li>
+          </ul>
+        </div>
+      </details>
     </div>
   </div>
 </div>

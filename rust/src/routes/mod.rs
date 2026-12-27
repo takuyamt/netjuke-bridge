@@ -59,6 +59,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/reindex", post(catalog::api_reindex))
         .route("/api/shutdown", post(player::api_shutdown))
         // YouTube API
+        .route("/api/youtube/search", get(youtube::api_youtube_search))
         .route("/api/youtube/play", post(youtube::api_youtube_play))
         .route("/api/youtube/queue", post(youtube::api_youtube_queue))
         .route(

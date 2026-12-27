@@ -550,6 +550,7 @@ let lastPlayedYoutube = null;
 let ytLoadingAction = '';
 let ytLoadingPlayTitle = '';
 let youtubeBookmarks = [];
+let youtubeSearchResults = [];
 
 function switchSourceTab(tab) {
   const isYt = tab === 'youtube';
@@ -575,7 +576,7 @@ function setYtStatus(text, kind = '') {
 
 function setYtBusy(busy) {
   ytBusy = busy;
-  ['ytPlayBtn', 'ytQueueBtn', 'ytBookmarkBtn', 'ytSaveCurrentBtn'].forEach(id => {
+  ['ytSearchBtn', 'ytPlayBtn', 'ytQueueBtn', 'ytBookmarkBtn', 'ytSaveCurrentBtn'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = busy;
   });
@@ -585,6 +586,9 @@ function setYtBusy(busy) {
     ytLoadingPlayTitle = '';
   }
   renderYoutubeBookmarks(youtubeBookmarks);
+  if (youtubeSearchResults.length > 0) {
+    renderYoutubeSearchResults(youtubeSearchResults);
+  }
 }
 
 function setNowPlayingLoadingMessage(npSub, msg) {
@@ -806,6 +810,115 @@ async function deleteYoutubeBookmark(id) {
   } finally {
     setYtBusy(false);
   }
+}
+
+function looksLikeYoutubeUrl(text) {
+  return /https?:\/\/([^\s/]*\.)?(youtube\.com|youtu\.be)\b/i.test(String(text || ''));
+}
+
+function onYoutubeInputSubmit() {
+  const input = document.getElementById('ytUrlInput');
+  const val = (input ? input.value : '').trim();
+  if (!val) return;
+  if (looksLikeYoutubeUrl(val)) {
+    playYoutube();
+  } else {
+    searchYoutube();
+  }
+}
+
+function renderYoutubeSearchResults(list) {
+  youtubeSearchResults = Array.isArray(list) ? list : [];
+  const sec = document.getElementById('ytSearchSection');
+  const header = document.getElementById('ytSearchHeader');
+  const listEl = document.getElementById('ytSearchList');
+  if (!sec || !listEl) return;
+  if (youtubeSearchResults.length === 0) {
+    sec.style.display = 'none';
+    listEl.innerHTML = '';
+    return;
+  }
+  sec.style.display = 'block';
+  if (header) header.textContent = `🔍 検索結果 (${youtubeSearchResults.length} 件)`;
+  listEl.innerHTML = youtubeSearchResults.map((t, idx) => {
+    const pageUrl = typeof t.url === 'string' && t.url.startsWith('yt:') ? t.url.slice(3) : (t.url || '');
+    return `
+      <div class="bm-row" onclick="playYoutubeSearchResult(${idx})" title="${esc(pageUrl)}">
+        <div class="bm-title">${esc(t.title)}</div>
+        <div class="bm-footer">
+          <div class="bm-meta">
+            <span class="fmt">YOUTUBE</span>
+            <span class="bm-artist">${esc(t.artist || 'YouTube')}</span>
+            ${t.duration ? `<span class="dur">${esc(t.duration)}</span>` : ''}
+          </div>
+          <div class="bm-actions">
+            <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>▶ 再生</button>
+            <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>+キュー</button>
+            <button class="btn-sm" onclick="event.stopPropagation(); bookmarkYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>★ 保存</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function clearYoutubeSearch() {
+  renderYoutubeSearchResults([]);
+}
+
+async function searchYoutube() {
+  if (ytBusy) return;
+  const input = document.getElementById('ytUrlInput');
+  const q = (input ? input.value : '').trim();
+  if (!q) {
+    ytUserMessageSet = true;
+    setYtStatus('検索キーワードを入力してください', 'error');
+    return;
+  }
+  if (looksLikeYoutubeUrl(q)) {
+    await playYoutube();
+    return;
+  }
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  setYtStatus(`「${q}」を YouTube で検索しています...`, '');
+  try {
+    const res = await api(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=10`);
+    if (res && res.ok && Array.isArray(res.results)) {
+      renderYoutubeSearchResults(res.results);
+      setYtStatus(`「${q}」の検索結果: ${res.results.length} 件`, 'ok');
+    } else {
+      renderYoutubeSearchResults([]);
+      setYtStatus((res && res.error) || 'YouTube 検索に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+  }
+}
+
+function getSearchResultPageUrl(idx) {
+  const t = youtubeSearchResults[idx];
+  if (!t || typeof t.url !== 'string') return '';
+  return t.url.startsWith('yt:') ? t.url.slice(3) : t.url;
+}
+
+function playYoutubeSearchResult(idx) {
+  const t = youtubeSearchResults[idx];
+  const url = getSearchResultPageUrl(idx);
+  if (t && url) playYoutube(url, -1, t.title || 'YouTube');
+}
+
+function queueYoutubeSearchResult(idx) {
+  const url = getSearchResultPageUrl(idx);
+  if (url) queueYoutube(url, -1);
+}
+
+function bookmarkYoutubeSearchResult(idx) {
+  const t = youtubeSearchResults[idx];
+  const url = getSearchResultPageUrl(idx);
+  if (t && url) addYoutubeBookmark(url, t.title || '');
 }
 
 function playYoutubeUrl(idx) {
@@ -1098,6 +1211,8 @@ async function testRemoKey(key) {
 
 initAutoBootPref();
 initSourceTab();
+const shortcutEpEl = document.getElementById('ytShortcutEndpoint');
+if (shortcutEpEl) shortcutEpEl.textContent = `${location.origin}/api/youtube/play`;
 loadYoutubeBookmarks();
 pollStatus();
 setInterval(pollStatus, 1500);
