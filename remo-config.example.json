@@ -12,7 +12,10 @@
       "down": "",
       "enter": "",
       "back": "",
-      "play": ""
+      "play": "",
+      "vol_up": "",
+      "vol_down": "",
+      "mute": ""
     }
   },
   "signals": {},

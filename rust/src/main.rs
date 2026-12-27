@@ -220,6 +220,11 @@ async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "automation": st.automation.get_status(),
         "remoReady": st.remo.is_ready(false),
         "remoConfigured": st.remo.is_configured(),
+        "remoVolKeys": {
+            "volUp": st.remo.has_key("vol_up"),
+            "volDown": st.remo.has_key("vol_down"),
+            "mute": st.remo.has_key("mute"),
+        },
         "ytdlpAvailable": st.cfg.ytdlp_available,
         "lastStreamClientIp": snap.last_stream_client_ip,
         "nasnes": nasnes,
