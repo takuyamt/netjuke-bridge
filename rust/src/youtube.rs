@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::config::atomic_write_json;
 use crate::nasne::Track;
 
 pub const YOUTUBE_URL_PREFIX: &str = "yt:";
@@ -118,12 +119,9 @@ impl YoutubeStreamCache {
             .unwrap_or(false)
     }
 
-    pub fn put(&self, page_url: &str, info: DirectStreamInfo) {
-        let key = stream_cache_key(page_url);
-        let mut guard = self.entries.lock().unwrap();
+    fn insert_entry(guard: &mut HashMap<String, CachedStream>, ttl: Duration, key: String, info: DirectStreamInfo) {
         if guard.len() >= STREAM_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
             // Evict expired first, otherwise evict oldest
-            let ttl = self.ttl;
             guard.retain(|_, v| v.fetched_at.elapsed() < ttl);
             if guard.len() >= STREAM_CACHE_MAX_ENTRIES {
                 if let Some(oldest_key) = guard
@@ -142,6 +140,25 @@ impl YoutubeStreamCache {
                 fetched_at: Instant::now(),
             },
         );
+    }
+
+    /// Store `info` under `primary_url` and optionally an `alias_url` (e.g. canonical watch URL
+    /// resolved from a channel/live URL) when their cache keys differ.
+    pub fn put_with_aliases(
+        &self,
+        primary_url: &str,
+        alias_url: Option<&str>,
+        info: DirectStreamInfo,
+    ) {
+        let primary_key = stream_cache_key(primary_url);
+        let alias_key = alias_url
+            .map(stream_cache_key)
+            .filter(|k| k != &primary_key);
+        let mut guard = self.entries.lock().unwrap();
+        if let Some(ak) = alias_key {
+            Self::insert_entry(&mut guard, self.ttl, ak, info.clone());
+        }
+        Self::insert_entry(&mut guard, self.ttl, primary_key, info);
     }
 
     pub fn invalidate(&self, page_url: &str) {
@@ -230,22 +247,7 @@ impl YoutubeBookmarkStore {
     }
 
     fn save_to_disk(&self, list: &[YoutubeBookmark]) -> Result<(), String> {
-        let mut content = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-        content.push('\n');
-        let tmp_path = PathBuf::from(format!("{}.tmp", self.path.display()));
-        fs::write(&tmp_path, &content).map_err(|e| e.to_string())?;
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(5)
-                || err.raw_os_error() == Some(32)
-            {
-                fs::write(&self.path, &content).map_err(|e| e.to_string())?;
-                let _ = fs::remove_file(&tmp_path);
-            } else {
-                return Err(err.to_string());
-            }
-        }
-        Ok(())
+        atomic_write_json(&self.path, list)
     }
 }
 
@@ -443,23 +445,13 @@ fn parse_ytdlp_json_lines(stdout: &str, fallback_url: &str) -> Vec<Track> {
     tracks
 }
 
-pub async fn resolve_youtube_tracks(ytdlp_path: &Path, raw_url: &str) -> Result<Vec<Track>, String> {
-    let valid_url = validate_youtube_url(raw_url)?;
-
+async fn run_ytdlp(ytdlp_path: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(ytdlp_path);
-    cmd.args([
-        "--flat-playlist",
-        "--dump-json",
-        "--no-warnings",
-        "--playlist-end",
-        &MAX_PLAYLIST_ITEMS.to_string(),
-        "--",
-        &valid_url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -488,7 +480,26 @@ pub async fn resolve_youtube_tracks(ytdlp_path: &Path, raw_url: &str) -> Result<
         return Err(format!("YouTube の解析に失敗しました: {detail}"));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub async fn resolve_youtube_tracks(ytdlp_path: &Path, raw_url: &str) -> Result<Vec<Track>, String> {
+    let valid_url = validate_youtube_url(raw_url)?;
+    let max_items = MAX_PLAYLIST_ITEMS.to_string();
+    let stdout = run_ytdlp(
+        ytdlp_path,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--playlist-end",
+            &max_items,
+            "--",
+            &valid_url,
+        ],
+    )
+    .await?;
+
     let tracks = parse_ytdlp_json_lines(&stdout, &valid_url);
     if tracks.is_empty() {
         return Err("再生可能な YouTube 動画が見つかりませんでした".to_string());
@@ -510,50 +521,20 @@ pub async fn resolve_single_youtube_video(
     raw_url: &str,
 ) -> Result<(Track, DirectStreamInfo), String> {
     let valid_url = validate_youtube_url(raw_url)?;
-
-    let mut cmd = Command::new(ytdlp_path);
-    cmd.args([
-        "-f",
-        "bestaudio[ext=webm]/bestaudio",
-        "--dump-single-json",
-        "--no-playlist",
-        "--no-warnings",
-        "--",
-        &valid_url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "yt-dlp が見つかりません。`winget install yt-dlp.yt-dlp` でインストールするか、yt-dlp.exe をプロジェクト直下に配置してください。".to_string()
-        } else {
-            format!("yt-dlp の起動に失敗しました: {e}")
-        }
-    })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(RESOLVE_TIMEOUT_SECS),
-        child.wait_with_output(),
+    let stdout = run_ytdlp(
+        ytdlp_path,
+        &[
+            "-f",
+            "bestaudio[ext=webm]/bestaudio",
+            "--dump-single-json",
+            "--no-playlist",
+            "--no-warnings",
+            "--",
+            &valid_url,
+        ],
     )
-    .await
-    .map_err(|_| format!("YouTube 情報の取得がタイムアウトしました（{RESOLVE_TIMEOUT_SECS}秒）"))?
-    .map_err(|e| format!("yt-dlp の実行中にエラーが発生しました: {e}"))?;
+    .await?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("不明なエラー")
-            .trim();
-        return Err(format!("YouTube の解析に失敗しました: {detail}"));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let trimmed = stdout.trim();
     let v: Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("yt-dlp JSON パース失敗: {e}"))?;
@@ -589,15 +570,6 @@ pub async fn resolve_single_youtube_video(
             headers,
         },
     ))
-}
-
-pub async fn resolve_direct_audio_stream(
-    ytdlp_path: &Path,
-    page_url: &str,
-) -> Result<DirectStreamInfo, String> {
-    resolve_single_youtube_video(ytdlp_path, page_url)
-        .await
-        .map(|(_, info)| info)
 }
 
 #[cfg(test)]
@@ -659,12 +631,34 @@ mod tests {
             url: "https://example.googlevideo.com/audio".to_string(),
             headers: vec![("User-Agent".to_string(), "test".to_string())],
         };
-        cache.put("https://youtu.be/abc12345678?si=xyz", info.clone());
+        cache.put_with_aliases("https://youtu.be/abc12345678?si=xyz", None, info.clone());
         let hit = cache.get("https://www.youtube.com/watch?v=abc12345678");
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().url, info.url);
 
         cache.invalidate("https://youtu.be/abc12345678");
         assert!(cache.get("https://www.youtube.com/watch?v=abc12345678").is_none());
+    }
+
+    #[test]
+    fn test_stream_cache_put_with_aliases() {
+        let cache = YoutubeStreamCache::new();
+        let info = DirectStreamInfo {
+            url: "https://example.googlevideo.com/live".to_string(),
+            headers: vec![],
+        };
+        cache.put_with_aliases(
+            "https://www.youtube.com/@example/live",
+            Some("https://www.youtube.com/watch?v=liveVid12345"),
+            info.clone(),
+        );
+        assert_eq!(
+            cache.get("https://www.youtube.com/@example/live").unwrap().url,
+            info.url
+        );
+        assert_eq!(
+            cache.get("https://youtu.be/liveVid12345").unwrap().url,
+            info.url
+        );
     }
 }

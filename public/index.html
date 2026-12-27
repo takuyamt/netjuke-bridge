@@ -422,6 +422,13 @@
     </div>
   </div>
 
+  <div id="noticeBanner" class="auto-banner" role="status" aria-live="polite">
+    <span id="noticeBannerText"></span>
+    <div style="display:flex;gap:6px;">
+      <button class="btn-sm" onclick="dismissNoticeBanner()">閉じる</button>
+    </div>
+  </div>
+
   <div id="connectHint" class="hint">
     <div class="auto-opts">
       <button id="autoPowerBtn" class="btn-sm primary" onclick="startAutomation(false)">⚡ 電源ONして接続</button>
@@ -804,9 +811,7 @@ async function pollStatus() {
       hint.style.display = 'block';
     }
 
-    if (Date.now() >= powerOffBannerUntil) {
-      updateAutoBanner(s.automation);
-    }
+    updateAutoBanner(s.automation);
     if (!ytLoadingPlayTitle) {
       renderNowPlaying(s.state, s.currentTrack, s.elapsedSec, Boolean(s.buffering));
     }
@@ -1138,22 +1143,15 @@ async function drainHwVolumeQueue() {
       hwVolLastSentAt = Date.now();
       const res = await api('/api/remo/test', 'POST', { key });
       if (!res || !res.ok) {
-        powerOffBannerUntil = Date.now() + 4000;
-        updateAutoBanner({
-          state: 'failed',
-          message: `本体音量送信に失敗しました (${key}): ${(res && res.error) || '不明なエラー'}`,
-          finishedAt: powerOffBannerUntil,
-        });
+        showNoticeBanner(
+          `本体音量送信に失敗しました (${key}): ${(res && res.error) || '不明なエラー'}`,
+          'error',
+        );
       }
     }
   } catch (e) {
     hwVolQueue.length = 0;
-    powerOffBannerUntil = Date.now() + 4000;
-    updateAutoBanner({
-      state: 'failed',
-      message: `本体音量送信エラー: ${e.message || e}`,
-      finishedAt: powerOffBannerUntil,
-    });
+    showNoticeBanner(`本体音量送信エラー: ${e.message || e}`, 'error');
   } finally {
     hwVolSending = false;
   }
@@ -1539,7 +1537,29 @@ async function startAutomation(skipPowerOn) {
   pollStatus();
 }
 
-let powerOffBannerUntil = 0;
+let noticeBannerTimer = null;
+
+function dismissNoticeBanner() {
+  clearTimeout(noticeBannerTimer);
+  noticeBannerTimer = null;
+  const banner = document.getElementById('noticeBanner');
+  if (banner) banner.style.display = 'none';
+}
+
+function showNoticeBanner(message, kind = 'error', durationMs = 4000) {
+  const banner = document.getElementById('noticeBanner');
+  const text = document.getElementById('noticeBannerText');
+  if (!banner || !text) return;
+  clearTimeout(noticeBannerTimer);
+  banner.classList.remove('error', 'success');
+  if (kind === 'error') banner.classList.add('error');
+  if (kind === 'success') banner.classList.add('success');
+  text.textContent = message;
+  banner.style.display = 'flex';
+  if (durationMs > 0) {
+    noticeBannerTimer = setTimeout(dismissNoticeBanner, durationMs);
+  }
+}
 
 async function powerOffNetjuke() {
   const connected = Boolean(currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0);
@@ -1563,15 +1583,13 @@ async function powerOffNetjuke() {
     }
     await api('/api/control', 'POST', { action: 'stop' });
     const res = await api('/api/remo/test', 'POST', { key: 'power' });
-    powerOffBannerUntil = Date.now() + 4000;
     if (res && res.ok) {
-      updateAutoBanner({ state: 'succeeded', message: 'NAS-D55HD へ電源OFF信号を送信しました', finishedAt: powerOffBannerUntil });
+      showNoticeBanner('NAS-D55HD へ電源OFF信号を送信しました', 'success');
     } else {
-      updateAutoBanner({ state: 'failed', message: `電源OFF送信に失敗しました: ${(res && res.error) || '不明なエラー'}`, finishedAt: powerOffBannerUntil });
+      showNoticeBanner(`電源OFF送信に失敗しました: ${(res && res.error) || '不明なエラー'}`, 'error');
     }
   } catch (e) {
-    powerOffBannerUntil = Date.now() + 4000;
-    updateAutoBanner({ state: 'failed', message: `電源OFF送信に失敗しました: ${e.message}`, finishedAt: powerOffBannerUntil });
+    showNoticeBanner(`電源OFF送信に失敗しました: ${e.message}`, 'error');
   } finally {
     if (btn) btn.disabled = false;
     pollStatus();

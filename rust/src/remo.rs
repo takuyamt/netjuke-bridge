@@ -8,19 +8,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::atomic_write_json;
+
 const BASE_REQUIRED_KEYS: &[&str] = &["down", "enter", "back"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalRemoConfig {
     #[serde(default)]
     pub ip: String,
-}
-
-impl Default for LocalRemoConfig {
-    fn default() -> Self {
-        Self { ip: String::new() }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,22 +267,7 @@ impl RemoClient {
     }
 
     fn save_to_disk(&self, cfg: &RemoConfig) -> Result<(), String> {
-        let mut content = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-        content.push('\n');
-        let tmp_path = PathBuf::from(format!("{}.tmp", self.config_path.display()));
-        fs::write(&tmp_path, &content).map_err(|e| e.to_string())?;
-        if let Err(err) = fs::rename(&tmp_path, &self.config_path) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(5)
-                || err.raw_os_error() == Some(32)
-            {
-                fs::write(&self.config_path, &content).map_err(|e| e.to_string())?;
-                let _ = fs::remove_file(&tmp_path);
-            } else {
-                return Err(err.to_string());
-            }
-        }
-        Ok(())
+        atomic_write_json(&self.config_path, cfg)
     }
 
     pub fn get_config_snapshot(&self) -> RemoConfig {
