@@ -24,8 +24,8 @@
     "bootWaitMs": 15000,
     "minBootWaitMs": 3000,
     "keyIntervalMs": 700,
-    "maxServerSearchTries": 6,
-    "browseTimeoutMs": 3000,
+    "maxServerSearchTries": 10,
+    "browseTimeoutMs": 5000,
     "streamTimeoutMs": 10000,
     "serverSearchDirection": "up"
   },

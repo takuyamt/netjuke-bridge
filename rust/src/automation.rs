@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::audio::{AudioEngine, PlayOptions};
+use crate::config::lock_or_recover;
 use crate::nasne::Track;
 use crate::remo::{RemoClient, SequenceStep};
 use crate::ssdp::DlnaEvent;
@@ -100,7 +101,7 @@ impl AutomationRunner {
     }
 
     pub fn get_status(&self) -> AutomationStatus {
-        let g = self.inner.lock().unwrap();
+        let g = lock_or_recover(&self.inner);
         Self::status_from(&g)
     }
 
@@ -131,7 +132,7 @@ impl AutomationRunner {
 
     fn set_step(&self, run_id: u64, step: &str, message: String) {
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             if g.run_id != run_id {
                 return;
             }
@@ -157,7 +158,7 @@ impl AutomationRunner {
     }
 
     pub fn cancel(&self) -> serde_json::Value {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_or_recover(&self.inner);
         if g.state != "running" {
             return serde_json::json!({ "ok": true, "state": g.state });
         }
@@ -189,7 +190,7 @@ impl AutomationRunner {
 
         // Already running -> replace pending playback only
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             if g.state == "running" {
                 if let Some(po) = play_opts {
                     g.pending_play = Some(po);
@@ -205,7 +206,7 @@ impl AutomationRunner {
         // Already connected -> skip IR and play immediately
         if self.audio.is_connected() {
             let status = {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_or_recover(&self.inner);
                 g.state = "succeeded".to_string();
                 g.step = "start_playback".to_string();
                 g.message = if has_track {
@@ -236,7 +237,7 @@ impl AutomationRunner {
         // Validate Remo configuration
         if !self.remo.is_configured() {
             let msg = "Nature Remo の接続先（ローカル IP または Cloud トークン）が未設定です".to_string();
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.state = "failed".to_string();
             g.step = "failed".to_string();
             g.message = msg.clone();
@@ -247,7 +248,7 @@ impl AutomationRunner {
         let missing = self.remo.get_missing_required_keys(skip_power_on);
         if !missing.is_empty() {
             let msg = format!("未学習の赤外線キーがあります: {}", missing.join(", "));
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.state = "failed".to_string();
             g.step = "failed".to_string();
             g.message = msg.clone();
@@ -258,7 +259,7 @@ impl AutomationRunner {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (run_id, status) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             g.run_id += 1;
             g.state = "running".to_string();
             g.step = "starting".to_string();
@@ -330,7 +331,7 @@ impl AutomationRunner {
             Ok(()) => {}
             Err(ExecErr::Cancelled) => {}
             Err(ExecErr::Failed(err_msg)) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_or_recover(&self.inner);
                 if g.run_id != run_id {
                     return;
                 }
@@ -389,7 +390,7 @@ impl AutomationRunner {
                 let mut rx = self.dlna_tx.subscribe();
                 let ev = Self::wait_event(&mut rx, remaining, cancel_rx, |ev| match ev {
                     DlnaEvent::StreamConnected { ip } => ip_matches(ip),
-                    DlnaEvent::Description { ip } | DlnaEvent::SsdpMSearch { ip, .. } => {
+                    DlnaEvent::Description { ip } | DlnaEvent::SsdpMSearch { ip } => {
                         !target_ip.is_empty() && ip_matches(ip)
                     }
                     _ => false,
@@ -680,7 +681,7 @@ impl AutomationRunner {
             "NAS-D55HD と接続しました。再生を開始します...".to_string(),
         );
         let pending = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_or_recover(&self.inner);
             if g.run_id != run_id {
                 return;
             }
@@ -690,7 +691,7 @@ impl AutomationRunner {
         if let Some(po) = pending {
             self.audio.start_from_options(po).await;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_or_recover(&self.inner);
         if g.run_id != run_id {
             return;
         }

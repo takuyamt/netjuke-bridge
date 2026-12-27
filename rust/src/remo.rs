@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::atomic_write_json;
+use crate::config::{atomic_write_json, lock_or_recover};
 
 const BASE_REQUIRED_KEYS: &[&str] = &["down", "enter", "back"];
 
@@ -271,7 +271,7 @@ impl RemoClient {
     }
 
     pub fn get_config_snapshot(&self) -> RemoConfig {
-        self.config.lock().unwrap().clone()
+        lock_or_recover(&self.config).clone()
     }
 
     pub fn get_cloud_token(&self, cfg: &RemoConfig) -> String {
@@ -284,7 +284,7 @@ impl RemoClient {
     }
 
     pub fn has_key(&self, key_name: &str) -> bool {
-        let cfg = self.config.lock().unwrap();
+        let cfg = lock_or_recover(&self.config);
         Self::has_key_in(&cfg, key_name)
     }
 
@@ -332,7 +332,7 @@ impl RemoClient {
     }
 
     pub fn get_missing_required_keys(&self, skip_power_on: bool) -> Vec<String> {
-        let cfg = self.config.lock().unwrap();
+        let cfg = lock_or_recover(&self.config);
         Self::required_keys_in(&cfg, skip_power_on)
             .into_iter()
             .filter(|k| !Self::has_key_in(&cfg, k))
@@ -340,7 +340,7 @@ impl RemoClient {
     }
 
     pub fn is_configured(&self) -> bool {
-        let cfg = self.config.lock().unwrap();
+        let cfg = lock_or_recover(&self.config);
         self.is_configured_in(&cfg)
     }
 
@@ -352,7 +352,7 @@ impl RemoClient {
     }
 
     pub fn is_ready(&self, skip_power_on: bool) -> bool {
-        let cfg = self.config.lock().unwrap();
+        let cfg = lock_or_recover(&self.config);
         self.is_configured_in(&cfg)
             && Self::required_keys_in(&cfg, skip_power_on)
                 .iter()
@@ -360,8 +360,8 @@ impl RemoClient {
     }
 
     pub fn get_public_config(&self) -> PublicRemoConfig {
-        let cfg = self.config.lock().unwrap().clone();
-        let rate_limit = self.rate_limit.lock().unwrap().clone();
+        let cfg = lock_or_recover(&self.config).clone();
+        let rate_limit = lock_or_recover(&self.rate_limit).clone();
         let learned_keys: Vec<String> = cfg
             .signals
             .iter()
@@ -399,7 +399,7 @@ impl RemoClient {
             .as_object()
             .ok_or_else(|| "Invalid config payload".to_string())?;
 
-        let mut guard = self.config.lock().unwrap();
+        let mut guard = lock_or_recover(&self.config);
         let mut cfg = guard.clone();
 
         if let Some(mode) = obj.get("mode").and_then(|v| v.as_str()) {
@@ -495,7 +495,7 @@ impl RemoClient {
             });
         }
         let local_ip = {
-            let cfg = self.config.lock().unwrap();
+            let cfg = lock_or_recover(&self.config);
             cfg.local.ip.clone()
         };
         if local_ip.is_empty() {
@@ -555,7 +555,7 @@ impl RemoClient {
             data: sig.data,
         };
 
-        let mut guard = self.config.lock().unwrap();
+        let mut guard = lock_or_recover(&self.config);
         let mut cfg = guard.clone();
         let mut duplicate_of = None;
         for (existing_key, existing_sig) in &cfg.signals {
@@ -598,7 +598,7 @@ impl RemoClient {
     }
 
     pub async fn send_key(&self, key_name: &str) -> Result<Value, String> {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = lock_or_recover(&self.config).clone();
         if cfg.mode == "cloud" {
             self.send_key_cloud(&cfg, key_name).await
         } else {
@@ -661,7 +661,7 @@ impl RemoClient {
             .map_err(|e| e.to_string())?;
 
         {
-            let mut rl = self.rate_limit.lock().unwrap();
+            let mut rl = lock_or_recover(&self.rate_limit);
             if let Some(v) = res
                 .headers()
                 .get("x-rate-limit-remaining")

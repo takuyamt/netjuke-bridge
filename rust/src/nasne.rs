@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +7,9 @@ use tokio::sync::RwLock;
 
 use crate::config::NASNES;
 use crate::xml_util::{extract_attr, extract_xml_tag, xml_escape, xml_unescape};
+
+pub const UNKNOWN_ARTIST: &str = "(不明なアーティスト)";
+pub const UNKNOWN_ALBUM: &str = "(不明なアルバム)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +22,40 @@ pub struct Track {
     pub duration: String,
     pub format: String,
     pub url: String,
+}
+
+impl Track {
+    pub fn artist_display(&self) -> &str {
+        if self.artist.is_empty() {
+            UNKNOWN_ARTIST
+        } else {
+            &self.artist
+        }
+    }
+
+    pub fn album_display(&self) -> &str {
+        if self.album.is_empty() {
+            UNKNOWN_ALBUM
+        } else {
+            &self.album
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistSummary {
+    pub name: String,
+    pub track_count: usize,
+    pub album_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumSummary {
+    pub name: String,
+    pub artist: String,
+    pub track_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -62,23 +99,160 @@ pub fn create_catalog() -> CatalogMap {
     Arc::new(RwLock::new(map))
 }
 
-pub async fn get_all_tracks(catalog: &CatalogMap, nasne_ip: Option<&str>) -> Vec<Track> {
-    let guard = catalog.read().await;
+fn collect_track_refs<'a>(
+    guard: &'a HashMap<String, NasneEntry>,
+    nasne_ip: Option<&str>,
+) -> Vec<&'a Track> {
     if let Some(ip) = nasne_ip {
         if ip != "all" {
             return guard
                 .get(ip)
-                .map(|e| e.tracks.clone())
+                .map(|e| e.tracks.iter().collect())
                 .unwrap_or_default();
         }
     }
     let mut all = Vec::new();
     for &(ip, _) in NASNES {
         if let Some(entry) = guard.get(ip) {
-            all.extend(entry.tracks.iter().cloned());
+            all.extend(entry.tracks.iter());
         }
     }
     all
+}
+
+pub async fn get_all_tracks(catalog: &CatalogMap, nasne_ip: Option<&str>) -> Vec<Track> {
+    let guard = catalog.read().await;
+    collect_track_refs(&guard, nasne_ip)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+pub async fn aggregate_artists(catalog: &CatalogMap, nasne_ip: Option<&str>) -> Vec<ArtistSummary> {
+    let guard = catalog.read().await;
+    let mut map: HashMap<&str, (usize, HashSet<&str>)> = HashMap::new();
+    for t in collect_track_refs(&guard, nasne_ip) {
+        let entry = map
+            .entry(t.artist_display())
+            .or_insert_with(|| (0, HashSet::new()));
+        entry.0 += 1;
+        entry.1.insert(t.album_display());
+    }
+    let mut artists: Vec<ArtistSummary> = map
+        .into_iter()
+        .map(|(name, (track_count, albums))| ArtistSummary {
+            name: name.to_string(),
+            track_count,
+            album_count: albums.len(),
+        })
+        .collect();
+    artists.sort_by_cached_key(|a| a.name.to_lowercase());
+    artists
+}
+
+pub async fn aggregate_albums(
+    catalog: &CatalogMap,
+    nasne_ip: Option<&str>,
+    artist_filter: Option<&str>,
+) -> Vec<AlbumSummary> {
+    let guard = catalog.read().await;
+    let artist_filter = artist_filter.filter(|s| !s.is_empty());
+    let mut map: HashMap<&str, (&str, usize)> = HashMap::new();
+    for t in collect_track_refs(&guard, nasne_ip) {
+        if let Some(target_artist) = artist_filter {
+            if t.artist_display() != target_artist {
+                continue;
+            }
+        }
+        let entry = map
+            .entry(t.album_display())
+            .or_insert_with(|| (t.artist_display(), 0));
+        entry.1 += 1;
+    }
+    let mut albums: Vec<AlbumSummary> = map
+        .into_iter()
+        .map(|(name, (artist, track_count))| AlbumSummary {
+            name: name.to_string(),
+            artist: artist.to_string(),
+            track_count,
+        })
+        .collect();
+    albums.sort_by_cached_key(|a| a.name.to_lowercase());
+    albums
+}
+
+pub async fn query_tracks(
+    catalog: &CatalogMap,
+    nasne_ip: Option<&str>,
+    artist_filter: Option<&str>,
+    album_filter: Option<&str>,
+    query: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<Track>) {
+    let guard = catalog.read().await;
+    let artist_filter = artist_filter.filter(|s| !s.is_empty());
+    let album_filter = album_filter.filter(|s| !s.is_empty());
+    let query_lower = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let terms: Vec<&str> = query_lower
+        .as_deref()
+        .map(|q| q.split_whitespace().collect())
+        .unwrap_or_default();
+
+    let mut total = 0usize;
+    let mut page = Vec::with_capacity(limit.min(200));
+
+    for t in collect_track_refs(&guard, nasne_ip) {
+        if let Some(target_artist) = artist_filter {
+            if t.artist_display() != target_artist {
+                continue;
+            }
+        }
+        if let Some(target_album) = album_filter {
+            if t.album_display() != target_album {
+                continue;
+            }
+        }
+        if !terms.is_empty() {
+            let hay = format!("{} {} {} {}", t.title, t.artist, t.album, t.format).to_lowercase();
+            if !terms.iter().all(|term| hay.contains(term)) {
+                continue;
+            }
+        }
+        if total >= offset && page.len() < limit {
+            page.push(t.clone());
+        }
+        total += 1;
+    }
+    (total, page)
+}
+
+pub async fn find_track_by_id(catalog: &CatalogMap, track_id: &str) -> Option<Track> {
+    let guard = catalog.read().await;
+    collect_track_refs(&guard, None)
+        .into_iter()
+        .find(|t| t.id == track_id)
+        .cloned()
+}
+
+pub async fn find_tracks_by_ids(
+    catalog: &CatalogMap,
+    track_id: &str,
+    queue_ids: Option<&[String]>,
+) -> Option<(Track, Option<Vec<Track>>)> {
+    let guard = catalog.read().await;
+    let refs = collect_track_refs(&guard, None);
+    let found = refs.iter().find(|t| t.id == track_id).copied()?.clone();
+    let queue = queue_ids.map(|ids| {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let map: HashMap<&str, &Track> = refs.into_iter().map(|t| (t.id.as_str(), t)).collect();
+        ids.iter()
+            .filter_map(|id| map.get(id.as_str()).copied().cloned())
+            .collect()
+    });
+    Some((found, queue))
 }
 
 pub async fn get_nasne_statuses(catalog: &CatalogMap) -> Vec<NasneStatus> {

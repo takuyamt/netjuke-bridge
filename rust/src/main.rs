@@ -7,7 +7,6 @@ mod ssdp;
 mod xml_util;
 mod youtube;
 
-use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,8 +28,11 @@ use tokio_stream::StreamExt;
 use crate::audio::AudioEngine;
 use crate::automation::{AutomationRunner, AutomationStartOptions};
 use crate::config::{AppConfig, DlnaStreamMode, FRIENDLY_NAME, LIVE_CONTENT_LENGTH};
-use crate::nasne::{create_catalog, get_all_tracks, get_nasne_statuses, index_all_nasnes, CatalogMap};
-use crate::remo::RemoClient;
+use crate::nasne::{
+    aggregate_albums, aggregate_artists, create_catalog, find_track_by_id, find_tracks_by_ids,
+    get_nasne_statuses, index_all_nasnes, query_tracks, CatalogMap,
+};
+use crate::remo::{PublicRemoConfig, RemoClient};
 use crate::ssdp::{spawn_ssdp, DlnaEvent};
 use crate::xml_util::{
     build_didl, device_desc_xml, extract_xml_tag, soap_envelope, xml_escape, CDS_SCPD_XML,
@@ -236,39 +238,27 @@ struct NasneQuery {
     nasne: Option<String>,
 }
 
+fn json_error(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "ok": false, "error": msg.into() })))
+}
+
+fn remo_config_with_ip(st: &AppState, cfg: PublicRemoConfig) -> Value {
+    let mut v = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "lastStreamClientIp".to_string(),
+            json!(st.audio.last_stream_client_ip()),
+        );
+    }
+    v
+}
+
 async fn api_artists(
     State(st): State<Arc<AppState>>,
     Query(q): Query<NasneQuery>,
 ) -> Json<Value> {
-    let list = get_all_tracks(&st.catalog, q.nasne.as_deref()).await;
-    let mut map: HashMap<String, (usize, HashSet<String>)> = HashMap::new();
-    for t in list {
-        let name = if t.artist.is_empty() {
-            "(不明なアーティスト)".to_string()
-        } else {
-            t.artist
-        };
-        let album = if t.album.is_empty() {
-            "(不明なアルバム)".to_string()
-        } else {
-            t.album
-        };
-        let entry = map.entry(name).or_insert_with(|| (0, HashSet::new()));
-        entry.0 += 1;
-        entry.1.insert(album);
-    }
-    let mut artists: Vec<(String, usize, usize)> = map
-        .into_iter()
-        .map(|(name, (tc, albums))| (name, tc, albums.len()))
-        .collect();
-    artists.sort_by_cached_key(|a| a.0.to_lowercase());
-    let json_list: Vec<Value> = artists
-        .into_iter()
-        .map(|(name, track_count, album_count)| {
-            json!({ "name": name, "trackCount": track_count, "albumCount": album_count })
-        })
-        .collect();
-    Json(json!({ "artists": json_list }))
+    let artists = aggregate_artists(&st.catalog, q.nasne.as_deref()).await;
+    Json(json!({ "artists": artists }))
 }
 
 #[derive(Deserialize)]
@@ -281,40 +271,8 @@ async fn api_albums(
     State(st): State<Arc<AppState>>,
     Query(q): Query<AlbumsQuery>,
 ) -> Json<Value> {
-    let mut list = get_all_tracks(&st.catalog, q.nasne.as_deref()).await;
-    if let Some(artist) = q.artist.as_deref().filter(|s| !s.is_empty()) {
-        list.retain(|t| {
-            let a = if t.artist.is_empty() { "(不明なアーティスト)" } else { &t.artist };
-            a == artist
-        });
-    }
-    let mut map: HashMap<String, (String, usize)> = HashMap::new();
-    for t in list {
-        let album = if t.album.is_empty() {
-            "(不明なアルバム)".to_string()
-        } else {
-            t.album
-        };
-        let artist = if t.artist.is_empty() {
-            "(不明なアーティスト)".to_string()
-        } else {
-            t.artist
-        };
-        let entry = map.entry(album).or_insert_with(|| (artist, 0));
-        entry.1 += 1;
-    }
-    let mut albums: Vec<(String, String, usize)> = map
-        .into_iter()
-        .map(|(name, (artist, tc))| (name, artist, tc))
-        .collect();
-    albums.sort_by_cached_key(|a| a.0.to_lowercase());
-    let json_list: Vec<Value> = albums
-        .into_iter()
-        .map(|(name, artist, track_count)| {
-            json!({ "name": name, "artist": artist, "trackCount": track_count })
-        })
-        .collect();
-    Json(json!({ "albums": json_list }))
+    let albums = aggregate_albums(&st.catalog, q.nasne.as_deref(), q.artist.as_deref()).await;
+    Json(json!({ "albums": albums }))
 }
 
 #[derive(Deserialize)]
@@ -331,30 +289,18 @@ async fn api_tracks(
     State(st): State<Arc<AppState>>,
     Query(q): Query<TracksQuery>,
 ) -> Json<Value> {
-    let mut list = get_all_tracks(&st.catalog, q.nasne.as_deref()).await;
-    if let Some(artist) = q.artist.as_deref().filter(|s| !s.is_empty()) {
-        list.retain(|t| {
-            let a = if t.artist.is_empty() { "(不明なアーティスト)" } else { &t.artist };
-            a == artist
-        });
-    }
-    if let Some(album) = q.album.as_deref().filter(|s| !s.is_empty()) {
-        list.retain(|t| {
-            let a = if t.album.is_empty() { "(不明なアルバム)" } else { &t.album };
-            a == album
-        });
-    }
-    if let Some(query) = q.q.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
-        let terms: Vec<&str> = query.split_whitespace().collect();
-        list.retain(|t| {
-            let hay = format!("{} {} {} {}", t.title, t.artist, t.album, t.format).to_lowercase();
-            terms.iter().all(|term| hay.contains(term))
-        });
-    }
-    let total = list.len();
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
-    let page: Vec<_> = list.into_iter().skip(offset).take(limit).collect();
+    let (total, page) = query_tracks(
+        &st.catalog,
+        q.nasne.as_deref(),
+        q.artist.as_deref(),
+        q.album.as_deref(),
+        q.q.as_deref(),
+        offset,
+        limit,
+    )
+    .await;
     Json(json!({ "total": total, "offset": offset, "tracks": page }))
 }
 
@@ -370,15 +316,14 @@ async fn api_play(
     Json(body): Json<PlayBody>,
 ) -> (StatusCode, Json<Value>) {
     let Some(track_id) = body.track_id else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing trackId" })));
+        return json_error(StatusCode::BAD_REQUEST, "Missing trackId");
     };
-    let all = get_all_tracks(&st.catalog, None).await;
-    let Some(found) = all.iter().find(|t| t.id == track_id).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Track not found" })));
+    let Some((found, maybe_queue)) =
+        find_tracks_by_ids(&st.catalog, &track_id, body.queue_ids.as_deref()).await
+    else {
+        return json_error(StatusCode::NOT_FOUND, "Track not found");
     };
-    if let Some(q_ids) = body.queue_ids {
-        let map: HashMap<String, _> = all.into_iter().map(|t| (t.id.clone(), t)).collect();
-        let queue: Vec<_> = q_ids.into_iter().filter_map(|id| map.get(&id).cloned()).collect();
+    if let Some(queue) = maybe_queue {
         st.audio.set_queue(queue);
     }
     st.audio.play_track(found.clone(), true);
@@ -396,11 +341,10 @@ async fn api_queue_add(
     Json(body): Json<QueueAddBody>,
 ) -> (StatusCode, Json<Value>) {
     let Some(track_id) = body.track_id else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing trackId" })));
+        return json_error(StatusCode::BAD_REQUEST, "Missing trackId");
     };
-    let all = get_all_tracks(&st.catalog, None).await;
-    let Some(found) = all.into_iter().find(|t| t.id == track_id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Track not found" })));
+    let Some(found) = find_track_by_id(&st.catalog, &track_id).await else {
+        return json_error(StatusCode::NOT_FOUND, "Track not found");
     };
     let count = st.audio.add_queue(found).await;
     (StatusCode::OK, Json(json!({ "ok": true, "queueCount": count })))
@@ -493,19 +437,16 @@ async fn api_shutdown(
     State(st): State<Arc<AppState>>,
 ) -> (StatusCode, Json<Value>) {
     if !is_loopback_addr(addr) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "Forbidden: loopback only" })),
-        );
+        return json_error(StatusCode::FORBIDDEN, "Forbidden: loopback only");
     }
     let xrw = headers
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if xrw.is_empty() {
-        return (
+        return json_error(
             StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "Forbidden: missing X-Requested-With header" })),
+            "Forbidden: missing X-Requested-With header",
         );
     }
     println!("[System] Shutdown requested from {addr}; stopping playback and exiting...");
@@ -532,12 +473,8 @@ async fn resolve_youtube_input_tracks(
     st: &AppState,
     raw_url: &str,
 ) -> Result<Vec<nasne::Track>, (StatusCode, Json<Value>)> {
-    let valid_url = youtube::validate_youtube_url(raw_url).map_err(|err| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        )
-    })?;
+    let valid_url =
+        youtube::validate_youtube_url(raw_url).map_err(|err| json_error(StatusCode::BAD_REQUEST, err))?;
 
     // Fast path 1: Single-video bookmark already has metadata -> skip first yt-dlp invocation
     let is_playlist = youtube::is_playlist_url(&valid_url);
@@ -556,12 +493,7 @@ async fn resolve_youtube_input_tracks(
         let (track, direct_info) =
             youtube::resolve_single_youtube_video(&st.cfg.ytdlp_path, &valid_url)
                 .await
-                .map_err(|err| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "ok": false, "error": err })),
-                    )
-                })?;
+                .map_err(|err| json_error(StatusCode::BAD_REQUEST, err))?;
         let alias = track.url.strip_prefix(youtube::YOUTUBE_URL_PREFIX);
         st.yt_stream_cache
             .put_with_aliases(&valid_url, alias, direct_info);
@@ -570,12 +502,7 @@ async fn resolve_youtube_input_tracks(
 
     youtube::resolve_youtube_tracks(&st.cfg.ytdlp_path, &valid_url)
         .await
-        .map_err(|err| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": err })),
-            )
-        })
+        .map_err(|err| json_error(StatusCode::BAD_REQUEST, err))
 }
 
 async fn api_youtube_play(
@@ -677,7 +604,7 @@ async fn api_youtube_bookmarks_add(
     let raw_url = body.url.as_deref().unwrap_or("");
     let valid_url = match youtube::validate_youtube_url(raw_url) {
         Ok(u) => u,
-        Err(err) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
 
     let custom_title = body.title.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -687,7 +614,7 @@ async fn api_youtube_bookmarks_add(
             if custom_title.is_some() {
                 Vec::new()
             } else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err })));
+                return json_error(StatusCode::BAD_REQUEST, err);
             }
         }
     };
@@ -703,7 +630,7 @@ async fn api_youtube_bookmarks_add(
                 Json(json!({ "ok": true, "bookmark": bookmark, "bookmarks": bookmarks })),
             )
         }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
     }
 }
 
@@ -715,10 +642,7 @@ fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
         // Wait briefly on startup so nasne indexing and initial HTTP requests aren't contested
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         const MAX_WARMUP_BOOKMARKS: usize = 10;
-        let interval_mins: u64 = std::env::var("YT_WARMUP_INTERVAL_MINS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(180); // Default: 3 hours (0 = startup once only)
+        let interval_mins = st.cfg.yt_warmup_interval_mins;
         let refresh_threshold_secs: u64 = if interval_mins > 30 {
             (interval_mins - 30) * 60
         } else {
@@ -777,7 +701,7 @@ async fn api_youtube_bookmarks_delete(
 ) -> (StatusCode, Json<Value>) {
     match st.yt_bookmarks.remove(&id) {
         Ok(bookmarks) => (StatusCode::OK, Json(json!({ "ok": true, "bookmarks": bookmarks }))),
-        Err(err) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => json_error(StatusCode::NOT_FOUND, err),
     }
 }
 
@@ -805,11 +729,7 @@ async fn api_automation_cancel(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn api_remo_config_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let mut v = serde_json::to_value(st.remo.get_public_config()).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("lastStreamClientIp".to_string(), json!(st.audio.last_stream_client_ip()));
-    }
-    Json(v)
+    Json(remo_config_with_ip(&st, st.remo.get_public_config()))
 }
 
 async fn api_remo_config_post(
@@ -817,14 +737,11 @@ async fn api_remo_config_post(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     match st.remo.update_config(&body) {
-        Ok(updated) => {
-            let mut v = serde_json::to_value(updated).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("lastStreamClientIp".to_string(), json!(st.audio.last_stream_client_ip()));
-            }
-            (StatusCode::OK, Json(json!({ "ok": true, "config": v })))
-        }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Ok(updated) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "config": remo_config_with_ip(&st, updated) })),
+        ),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
     }
 }
 
@@ -841,16 +758,14 @@ async fn api_remo_learn(
 ) -> (StatusCode, Json<Value>) {
     let key = body.key.as_deref().unwrap_or("");
     match st.remo.learn_key(key, body.force).await {
-        Ok(learned) => {
-            let mut v = serde_json::to_value(st.remo.get_public_config()).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("lastStreamClientIp".to_string(), json!(st.audio.last_stream_client_ip()));
-            }
-            (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "learned": learned, "config": v })),
-            )
-        }
+        Ok(learned) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "learned": learned,
+                "config": remo_config_with_ip(&st, st.remo.get_public_config()),
+            })),
+        ),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.message, "duplicateOf": err.duplicate_of })),
@@ -870,7 +785,7 @@ async fn api_remo_test(
     let key = body.key.as_deref().unwrap_or("");
     match st.remo.send_key(key).await {
         Ok(sent) => (StatusCode::OK, Json(sent)),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
     }
 }
 

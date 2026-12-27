@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::config::atomic_write_json;
+use crate::config::{atomic_write_json, lock_or_recover};
 use crate::nasne::Track;
+
+static BOOKMARK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const YOUTUBE_URL_PREFIX: &str = "yt:";
 const MAX_PLAYLIST_ITEMS: usize = 50;
@@ -100,7 +103,7 @@ impl YoutubeStreamCache {
 
     pub fn get(&self, page_url: &str) -> Option<DirectStreamInfo> {
         let key = stream_cache_key(page_url);
-        let mut guard = self.entries.lock().unwrap();
+        let mut guard = lock_or_recover(&self.entries);
         if let Some(entry) = guard.get(&key) {
             if entry.fetched_at.elapsed() < self.ttl {
                 return Some(entry.info.clone());
@@ -112,7 +115,7 @@ impl YoutubeStreamCache {
 
     pub fn is_fresh_within(&self, page_url: &str, max_age: Duration) -> bool {
         let key = stream_cache_key(page_url);
-        let guard = self.entries.lock().unwrap();
+        let guard = lock_or_recover(&self.entries);
         guard
             .get(&key)
             .map(|e| e.fetched_at.elapsed() < max_age)
@@ -154,7 +157,7 @@ impl YoutubeStreamCache {
         let alias_key = alias_url
             .map(stream_cache_key)
             .filter(|k| k != &primary_key);
-        let mut guard = self.entries.lock().unwrap();
+        let mut guard = lock_or_recover(&self.entries);
         if let Some(ak) = alias_key {
             Self::insert_entry(&mut guard, self.ttl, ak, info.clone());
         }
@@ -163,7 +166,7 @@ impl YoutubeStreamCache {
 
     pub fn invalidate(&self, page_url: &str) {
         let key = stream_cache_key(page_url);
-        self.entries.lock().unwrap().remove(&key);
+        lock_or_recover(&self.entries).remove(&key);
     }
 
     pub fn try_begin_prefetch(&self, page_url: &str) -> bool {
@@ -175,12 +178,12 @@ impl YoutubeStreamCache {
 
     pub fn try_begin_refresh(&self, page_url: &str) -> bool {
         let key = stream_cache_key(page_url);
-        self.in_flight.lock().unwrap().insert(key)
+        lock_or_recover(&self.in_flight).insert(key)
     }
 
     pub fn end_prefetch(&self, page_url: &str) {
         let key = stream_cache_key(page_url);
-        self.in_flight.lock().unwrap().remove(&key);
+        lock_or_recover(&self.in_flight).remove(&key);
     }
 }
 
@@ -206,6 +209,14 @@ pub struct YoutubeBookmarkStore {
     items: Mutex<Vec<YoutubeBookmark>>,
 }
 
+fn bookmark_dedup_key(raw_url: &str) -> String {
+    if is_playlist_url(raw_url) {
+        raw_url.trim().to_string()
+    } else {
+        stream_cache_key(raw_url)
+    }
+}
+
 impl YoutubeBookmarkStore {
     pub fn new(path: PathBuf) -> Arc<Self> {
         let items = match fs::read_to_string(&path) {
@@ -219,12 +230,13 @@ impl YoutubeBookmarkStore {
     }
 
     pub fn list(&self) -> Vec<YoutubeBookmark> {
-        self.items.lock().unwrap().clone()
+        lock_or_recover(&self.items).clone()
     }
 
     pub fn add(&self, bm: YoutubeBookmark) -> Result<(YoutubeBookmark, Vec<YoutubeBookmark>), String> {
-        let mut guard = self.items.lock().unwrap();
-        if guard.iter().any(|x| x.url == bm.url) {
+        let mut guard = lock_or_recover(&self.items);
+        let new_key = bookmark_dedup_key(&bm.url);
+        if guard.iter().any(|x| bookmark_dedup_key(&x.url) == new_key) {
             return Err("この URL はすでにブックマークに登録されています".to_string());
         }
         let mut next = guard.clone();
@@ -235,7 +247,7 @@ impl YoutubeBookmarkStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<Vec<YoutubeBookmark>, String> {
-        let mut guard = self.items.lock().unwrap();
+        let mut guard = lock_or_recover(&self.items);
         let before = guard.len();
         let next: Vec<YoutubeBookmark> = guard.iter().filter(|x| x.id != id).cloned().collect();
         if next.len() == before {
@@ -291,8 +303,9 @@ pub fn make_bookmark_from_tracks(
         first.map(|t| t.duration.clone()).unwrap_or_default()
     };
 
+    let seq = BOOKMARK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     YoutubeBookmark {
-        id: format!("bm_{now}"),
+        id: format!("bm_{now}_{seq}"),
         url: valid_url,
         title,
         artist,
@@ -660,5 +673,28 @@ mod tests {
             cache.get("https://youtu.be/liveVid12345").unwrap().url,
             info.url
         );
+    }
+
+    #[test]
+    fn test_bookmark_dedup_key_and_unique_ids() {
+        assert_eq!(
+            bookmark_dedup_key("https://youtu.be/dQw4w9WgXcQ?si=abc"),
+            bookmark_dedup_key("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30")
+        );
+        assert_ne!(
+            bookmark_dedup_key("https://www.youtube.com/playlist?list=PL111"),
+            bookmark_dedup_key("https://www.youtube.com/playlist?list=PL222")
+        );
+        let b1 = make_bookmark_from_tracks(
+            "https://youtu.be/dQw4w9WgXcQ".to_string(),
+            Some("A"),
+            &[],
+        );
+        let b2 = make_bookmark_from_tracks(
+            "https://youtu.be/abc12345678".to_string(),
+            Some("B"),
+            &[],
+        );
+        assert_ne!(b1.id, b2.id);
     }
 }

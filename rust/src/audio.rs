@@ -13,8 +13,10 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::config::{AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH};
-use crate::nasne::{get_all_tracks, CatalogMap, Track};
+use crate::config::{
+    lock_or_recover, AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH,
+};
+use crate::nasne::{find_tracks_by_ids, get_all_tracks, CatalogMap, Track};
 use crate::youtube::{resolve_single_youtube_video, YoutubeStreamCache, YOUTUBE_URL_PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,17 +247,17 @@ impl AudioEngine {
     }
 
     pub fn is_connected(&self) -> bool {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_or_recover(&self.inner);
         !guard.live_clients.is_empty()
     }
 
     pub fn last_stream_client_ip(&self) -> String {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_or_recover(&self.inner);
         guard.last_stream_client_ip.clone()
     }
 
     pub fn snapshot(&self) -> PlayerSnapshot {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_or_recover(&self.inner);
         PlayerSnapshot {
             state: guard.state,
             buffering: guard.state == PlayerState::Playing && !guard.first_pcm_logged,
@@ -290,7 +292,7 @@ impl AudioEngine {
             let _ = tx.try_send(prefill);
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if !ip.is_empty() {
             guard.last_stream_client_ip = ip.clone();
         }
@@ -307,7 +309,7 @@ impl AudioEngine {
     }
 
     pub fn unregister_client(&self, id: u64) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if let Some(c) = guard.live_clients.remove(&id) {
             println!("[DLNA Stream] Client disconnected: {}", c.ip);
         }
@@ -318,7 +320,7 @@ impl AudioEngine {
             return;
         }
         let gen = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_or_recover(&self.inner);
             if push_history {
                 if let Some(prev) = guard.current_track.take() {
                     guard.history.push_back(prev);
@@ -376,7 +378,7 @@ impl AudioEngine {
 
     fn prefetch_next_youtube_in_queue(self: &Arc<Self>) {
         let next_yt_url = {
-            let guard = self.inner.lock().unwrap();
+            let guard = lock_or_recover(&self.inner);
             guard
                 .queue
                 .front()
@@ -393,7 +395,7 @@ impl AudioEngine {
             if !direct.is_empty() {
                 let first = direct.remove(0);
                 {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = lock_or_recover(&self.inner);
                     guard.queue = direct.into();
                 }
                 self.play_track(first, true);
@@ -401,24 +403,21 @@ impl AudioEngine {
             }
         }
         if let Some(track_id) = opts.track_id {
-            let all = get_all_tracks(&self.catalog, None).await;
-            let Some(found) = all.iter().find(|t| t.id == track_id).cloned() else {
+            let Some((found, maybe_queue)) =
+                find_tracks_by_ids(&self.catalog, &track_id, opts.queue_ids.as_deref()).await
+            else {
                 return;
             };
-            if let Some(q_ids) = opts.queue_ids {
-                let map: HashMap<String, Track> =
-                    all.into_iter().map(|t| (t.id.clone(), t)).collect();
-                let new_queue: VecDeque<Track> =
-                    q_ids.into_iter().filter_map(|id| map.get(&id).cloned()).collect();
-                let mut guard = self.inner.lock().unwrap();
-                guard.queue = new_queue;
+            if let Some(new_queue) = maybe_queue {
+                let mut guard = lock_or_recover(&self.inner);
+                guard.queue = new_queue.into();
             }
             self.play_track(found, true);
             return;
         }
         if opts.shuffle {
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = lock_or_recover(&self.inner);
                 guard.shuffle = true;
             }
             let pool = get_all_tracks(&self.catalog, opts.nasne.as_deref()).await;
@@ -431,7 +430,7 @@ impl AudioEngine {
 
     pub async fn play_next(self: &Arc<Self>) {
         let (next_from_queue, is_shuffle) = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_or_recover(&self.inner);
             (guard.queue.pop_front(), guard.shuffle)
         };
         if let Some(next) = next_from_queue {
@@ -451,7 +450,7 @@ impl AudioEngine {
 
     pub fn play_prev(self: &Arc<Self>) {
         let prev = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_or_recover(&self.inner);
             let prev = guard.history.pop_back();
             if prev.is_some() {
                 if let Some(cur) = guard.current_track.take() {
@@ -466,7 +465,7 @@ impl AudioEngine {
     }
 
     pub fn pause(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if guard.state == PlayerState::Playing {
             guard.state = PlayerState::Paused;
             guard.pause_requested_at = Some(Instant::now());
@@ -474,7 +473,7 @@ impl AudioEngine {
     }
 
     pub fn resume(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if guard.state == PlayerState::Paused {
             guard.state = PlayerState::Playing;
             guard.pause_requested_at = None;
@@ -482,7 +481,7 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if let Some(abort) = guard.ffmpeg_abort.take() {
             abort.abort();
         }
@@ -501,17 +500,17 @@ impl AudioEngine {
         if !volume_pct.is_finite() {
             return;
         }
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         guard.volume_pct = volume_pct.clamp(0.0, 100.0);
     }
 
     pub fn set_shuffle(&self, shuffle: Option<bool>) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         guard.shuffle = shuffle.unwrap_or(!guard.shuffle);
     }
 
     pub fn set_queue(&self, tracks: Vec<Track>) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         guard.queue = tracks.into();
     }
 
@@ -521,10 +520,10 @@ impl AudioEngine {
 
     pub async fn add_tracks_to_queue(self: &Arc<Self>, tracks: Vec<Track>) -> usize {
         if tracks.is_empty() {
-            return self.inner.lock().unwrap().queue.len();
+            return lock_or_recover(&self.inner).queue.len();
         }
         let should_start = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_or_recover(&self.inner);
             for t in tracks {
                 guard.queue.push_back(t);
             }
@@ -535,17 +534,17 @@ impl AudioEngine {
         } else {
             self.prefetch_next_youtube_in_queue();
         }
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_or_recover(&self.inner);
         guard.queue.len()
     }
 
     pub fn clear_queue(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         guard.queue.clear();
     }
 
     pub fn set_norm_mode(&self, mode: NormMode, target_lufs: Option<f64>) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         guard.norm_mode = mode;
         if let Some(t) = target_lufs {
             if t.is_finite() {
@@ -657,7 +656,7 @@ impl AudioEngine {
         let ffmpeg_path = self.cfg.ffmpeg_path.clone();
         let ytdlp_path = self.cfg.ytdlp_path.clone();
         let (norm_mode, norm_target_lufs) = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_or_recover(&self.inner);
             let mode = if allow_norm {
                 guard.norm_mode
             } else {
@@ -692,7 +691,7 @@ impl AudioEngine {
                         }
                         Err(err) => {
                             eprintln!("[yt-dlp] {err}");
-                            let mut guard = engine.inner.lock().unwrap();
+                            let mut guard = lock_or_recover(&engine.inner);
                             if guard.generation == gen {
                                 guard.ffmpeg_ended = true;
                             }
@@ -705,7 +704,7 @@ impl AudioEngine {
             };
 
             {
-                let guard = engine.inner.lock().unwrap();
+                let guard = lock_or_recover(&engine.inner);
                 if guard.generation != gen {
                     return;
                 }
@@ -731,7 +730,7 @@ impl AudioEngine {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("[ffmpeg] Failed to spawn ({}): {err}", ffmpeg_path.display());
-                    let mut guard = engine.inner.lock().unwrap();
+                    let mut guard = lock_or_recover(&engine.inner);
                     if guard.generation == gen {
                         guard.ffmpeg_ended = true;
                     }
@@ -766,7 +765,7 @@ impl AudioEngine {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     let (stale, full) = {
-                        let guard = engine.inner.lock().unwrap();
+                        let guard = lock_or_recover(&engine.inner);
                         (
                             guard.generation != gen,
                             guard.pcm_buf.len() >= engine.max_pcm_buffer,
@@ -787,7 +786,7 @@ impl AudioEngine {
                     Ok(n) => {
                         emitted_bytes += n as u64;
                         let stale = {
-                            let mut guard = engine.inner.lock().unwrap();
+                            let mut guard = lock_or_recover(&engine.inner);
                             if guard.generation != gen {
                                 true
                             } else {
@@ -822,7 +821,7 @@ impl AudioEngine {
             let code = status.and_then(|s| s.code()).unwrap_or(-1);
 
             let retry_plan = {
-                let mut guard = engine.inner.lock().unwrap();
+                let mut guard = lock_or_recover(&engine.inner);
                 if guard.generation != gen {
                     return;
                 }
@@ -860,7 +859,7 @@ impl AudioEngine {
             }
         });
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_or_recover(&self.inner);
         if guard.generation == gen {
             guard.ffmpeg_abort = Some(handle.abort_handle());
         } else {
@@ -880,7 +879,7 @@ impl AudioEngine {
                 let mut notify_reader = false;
 
                 {
-                    let mut guard = engine.inner.lock().unwrap();
+                    let mut guard = lock_or_recover(&engine.inner);
                     let mut out_chunk = engine.silence_chunk.clone();
                     let mut wrote_audio = false;
 
