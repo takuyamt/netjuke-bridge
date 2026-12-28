@@ -1180,11 +1180,21 @@ function initAutoBootPref() {
   }
 }
 
-let dismissedAutoKey = null;
+const DISMISSED_AUTO_STORAGE_KEY = 'netjuke_dismissed_auto_key';
+let dismissedAutoKey = (() => {
+  try {
+    return localStorage.getItem(DISMISSED_AUTO_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+})();
 function dismissAutoBanner() {
   if (currentStatus && currentStatus.automation) {
     const a = currentStatus.automation;
     dismissedAutoKey = `${a.state}:${a.finishedAt || ''}`;
+    try {
+      localStorage.setItem(DISMISSED_AUTO_STORAGE_KEY, dismissedAutoKey);
+    } catch {}
   }
   document.getElementById('autoBanner').style.display = 'none';
 }
