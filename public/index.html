@@ -265,6 +265,10 @@
         <span>🔀 シャッフル</span>
         <span id="shuffleStateLabel" class="menu-val">OFF</span>
       </button>
+      <button id="repeatMenuBtn" onclick="ctrl('repeat'); closePops();">
+        <span>🔁 リピート</span>
+        <span id="repeatStateLabel" class="menu-val">OFF</span>
+      </button>
       <button onclick="shufflePlay(); closePops();">🎲 おまかせ再生</button>
       <button id="ytSaveCurrentBtn" style="display:none;" onclick="bookmarkCurrentYoutube(); closePops();">★ 再生中の YouTube を保存</button>
       <button class="danger" onclick="ctrl('stop'); closePops();">⏹ 停止</button>

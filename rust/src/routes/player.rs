@@ -7,7 +7,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::audio::PlayOptions;
+use crate::audio::{PlayOptions, RepeatMode};
 use crate::config::{NormMode, FRIENDLY_NAME};
 use crate::nasne::{find_track_by_id, find_tracks_by_ids, get_nasne_statuses};
 use crate::routes::{json_error, AppState};
@@ -28,6 +28,7 @@ pub async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "elapsedSec": snap.elapsed_sec,
         "volume": snap.volume_pct,
         "shuffle": snap.shuffle,
+        "repeatMode": snap.repeat_mode.as_str(),
         "normMode": snap.norm_mode.as_str(),
         "normTargetLufs": snap.norm_target_lufs,
         "queue": snap.queue,
@@ -155,7 +156,7 @@ pub async fn api_control(
         Some("pause") => st.audio.pause(),
         Some("resume") => st.audio.resume(),
         Some("stop") => st.audio.stop(),
-        Some("next") => st.audio.play_next().await,
+        Some("next") => st.audio.play_next(false).await,
         Some("prev") => st.audio.play_prev(),
         Some("volume") => {
             if let Some(v) = body.volume {
@@ -163,6 +164,10 @@ pub async fn api_control(
             }
         }
         Some("shuffle") => st.audio.set_shuffle(body.shuffle),
+        Some("repeat") => {
+            let mode = body.mode.as_deref().and_then(RepeatMode::parse_opt);
+            st.audio.set_repeat_mode(mode);
+        }
         Some("norm_mode") => {
             if let Some(m_str) = body.mode.as_deref() {
                 if let Some(mode) = NormMode::parse_opt(m_str) {
@@ -189,6 +194,7 @@ pub async fn api_control(
         "state": snap.state.as_str(),
         "volume": snap.volume_pct,
         "shuffle": snap.shuffle,
+        "repeatMode": snap.repeat_mode.as_str(),
         "normMode": snap.norm_mode.as_str(),
         "normTargetLufs": snap.norm_target_lufs,
     }))
