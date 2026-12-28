@@ -85,6 +85,10 @@ pub struct AppConfig {
     pub youtube_bookmarks_path: PathBuf,
     pub yt_warmup_interval_mins: u64,
     pub disable_ssdp: bool,
+    pub airplay_port: u16,
+    pub airplay_key_path: PathBuf,
+    pub airplay_sync_volume: bool,
+    pub disable_airplay: bool,
 }
 
 impl AppConfig {
@@ -165,6 +169,18 @@ impl AppConfig {
         let disable_ssdp = std::env::var("DISABLE_SSDP")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let airplay_port = std::env::var("AIRPLAY_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(5000);
+        let airplay_key_path = resolve_data_file_path("AIRPLAY_KEY_PATH", "airport.key");
+        let airplay_sync_volume = std::env::var("AIRPLAY_SYNC_VOLUME")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let disable_airplay = std::env::var("DISABLE_AIRPLAY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         Self {
             http_port,
@@ -185,6 +201,10 @@ impl AppConfig {
             youtube_bookmarks_path,
             yt_warmup_interval_mins,
             disable_ssdp,
+            airplay_port,
+            airplay_key_path,
+            airplay_sync_volume,
+            disable_airplay,
         }
     }
 

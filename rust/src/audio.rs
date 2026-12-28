@@ -14,7 +14,8 @@ use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::config::{
-    lock_or_recover, AppConfig, DlnaStreamMode, NormMode, CHANNELS, LIVE_CONTENT_LENGTH,
+    lock_or_recover, AppConfig, DlnaStreamMode, NormMode, CHANNELS, FRAME_BYTES,
+    LIVE_CONTENT_LENGTH,
 };
 use crate::dsp::{
     apply_volume_s16be, drain_pcm, intro_soft_start_gain, volume_pct_to_gain, DitherRng,
@@ -291,9 +292,11 @@ impl AudioEngine {
             let mut guard = lock_or_recover(&self.inner);
             if push_history {
                 if let Some(prev) = guard.current_track.take() {
-                    guard.history.push_back(prev);
-                    while guard.history.len() > 50 {
-                        guard.history.pop_front();
+                    if !prev.url.starts_with("live:") {
+                        guard.history.push_back(prev);
+                        while guard.history.len() > 50 {
+                            guard.history.pop_front();
+                        }
                     }
                 }
             }
@@ -321,6 +324,128 @@ impl AudioEngine {
         );
         self.spawn_ffmpeg_for_track(track, gen, true);
         self.prefetch_next_youtube_in_queue();
+    }
+
+    /// Start a generic live PCM input source (e.g. AirPlay, Bluetooth/WASAPI).
+    /// Returns the `generation` token; callers pass it to `push_live_pcm`, `flush_live_pcm`,
+    /// `update_live_track_meta`, and `stop_live_source`.
+    pub fn start_live_source(&self, track: Track) -> u64 {
+        let gen = {
+            let mut guard = lock_or_recover(&self.inner);
+            if let Some(prev) = guard.current_track.take() {
+                if !prev.url.starts_with("live:") {
+                    guard.history.push_back(prev);
+                    while guard.history.len() > 50 {
+                        guard.history.pop_front();
+                    }
+                }
+            }
+            if let Some(abort) = guard.ffmpeg_abort.take() {
+                abort.abort();
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.pcm_buf.clear();
+            guard.ffmpeg_ended = false;
+            guard.current_track = Some(track.clone());
+            guard.state = PlayerState::Playing;
+            // Live PCM sources are already mastered/volume-controlled by sender; disable intro attenuation.
+            guard.active_track_norm_mode = NormMode::Off;
+            guard.elapsed_bytes = 0;
+            guard.play_requested_at = Some(Instant::now());
+            guard.first_pcm_logged = false;
+            guard.first_write_logged = false;
+            guard.pause_requested_at = None;
+            guard.generation
+        };
+        self.buf_notify.notify_waiters();
+        println!(
+            "[Player] Live source started: {} ({})",
+            track.title, track.format
+        );
+        gen
+    }
+
+    /// Push big-endian 16-bit stereo PCM (`s16be`, 4-byte aligned frames) from an active live source.
+    /// Returns `false` if this source has been superseded or stopped.
+    pub fn push_live_pcm(&self, gen: u64, pcm_s16be: &[u8]) -> bool {
+        let aligned_len = (pcm_s16be.len() / FRAME_BYTES) * FRAME_BYTES;
+        if aligned_len == 0 {
+            return true;
+        }
+        let mut guard = lock_or_recover(&self.inner);
+        if guard.generation != gen || guard.state == PlayerState::Stopped {
+            return false;
+        }
+        if !guard.first_pcm_logged {
+            guard.first_pcm_logged = true;
+            if let Some(started) = guard.play_requested_at {
+                println!(
+                    "[Perf] Live source first PCM: +{}ms ({}B)",
+                    started.elapsed().as_millis(),
+                    aligned_len
+                );
+            }
+        }
+        // Keep live buffer bounded (~0.6s) to absorb clock drift without growing latency
+        let live_cap = ((self.cfg.byte_rate * 3) / 5 / FRAME_BYTES) * FRAME_BYTES;
+        guard.pcm_buf.extend(&pcm_s16be[..aligned_len]);
+        if guard.pcm_buf.len() > live_cap {
+            let excess = ((guard.pcm_buf.len() - live_cap) / FRAME_BYTES) * FRAME_BYTES;
+            for _ in 0..excess {
+                guard.pcm_buf.pop_front();
+            }
+        }
+        true
+    }
+
+    /// Clear buffered PCM for an active live source (e.g. AirPlay FLUSH on pause/skip).
+    pub fn flush_live_pcm(&self, gen: u64) {
+        let mut guard = lock_or_recover(&self.inner);
+        if guard.generation == gen {
+            guard.pcm_buf.clear();
+        }
+    }
+
+    /// Update Now Playing metadata (title / artist / album) for an active live source.
+    pub fn update_live_track_meta(
+        &self,
+        gen: u64,
+        title: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+    ) {
+        let mut guard = lock_or_recover(&self.inner);
+        if guard.generation != gen {
+            return;
+        }
+        if let Some(ref mut t) = guard.current_track {
+            if let Some(v) = title.filter(|s| !s.trim().is_empty()) {
+                t.title = v;
+            }
+            if let Some(v) = artist.filter(|s| !s.trim().is_empty()) {
+                t.artist = v;
+            }
+            if let Some(v) = album.filter(|s| !s.trim().is_empty()) {
+                t.album = v;
+            }
+        }
+    }
+
+    /// Stop an active live source if it is still the current generation.
+    pub fn stop_live_source(&self, gen: u64) {
+        let mut guard = lock_or_recover(&self.inner);
+        if guard.generation != gen {
+            return;
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.pcm_buf.clear();
+        guard.ffmpeg_ended = false;
+        guard.state = PlayerState::Stopped;
+        guard.current_track = None;
+        guard.elapsed_bytes = 0;
+        guard.first_pcm_logged = false;
+        guard.first_write_logged = false;
+        println!("[Player] Live source stopped");
     }
 
     pub fn prefetch_youtube_url(&self, page_url: String) {

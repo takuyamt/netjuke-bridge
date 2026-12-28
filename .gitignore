@@ -5,6 +5,7 @@ node_modules/
 Thumbs.db
 remo-config.json
 youtube-bookmarks.json
+airport.key
 ffmpeg.exe
 ffmpeg
 rust/target/
