@@ -9,15 +9,23 @@ use crate::nasne::{aggregate_albums, aggregate_artists, index_all_nasnes, query_
 use crate::routes::AppState;
 
 #[derive(Deserialize)]
-pub struct NasneQuery {
+pub struct ArtistsQuery {
     nasne: Option<String>,
+    format: Option<String>,
+    q: Option<String>,
 }
 
 pub async fn api_artists(
     State(st): State<Arc<AppState>>,
-    Query(q): Query<NasneQuery>,
+    Query(q): Query<ArtistsQuery>,
 ) -> Json<Value> {
-    let artists = aggregate_artists(&st.catalog, q.nasne.as_deref()).await;
+    let artists = aggregate_artists(
+        &st.catalog,
+        q.nasne.as_deref(),
+        q.format.as_deref(),
+        q.q.as_deref(),
+    )
+    .await;
     Json(json!({ "artists": artists }))
 }
 
@@ -25,13 +33,22 @@ pub async fn api_artists(
 pub struct AlbumsQuery {
     nasne: Option<String>,
     artist: Option<String>,
+    format: Option<String>,
+    q: Option<String>,
 }
 
 pub async fn api_albums(
     State(st): State<Arc<AppState>>,
     Query(q): Query<AlbumsQuery>,
 ) -> Json<Value> {
-    let albums = aggregate_albums(&st.catalog, q.nasne.as_deref(), q.artist.as_deref()).await;
+    let albums = aggregate_albums(
+        &st.catalog,
+        q.nasne.as_deref(),
+        q.artist.as_deref(),
+        q.format.as_deref(),
+        q.q.as_deref(),
+    )
+    .await;
     Json(json!({ "albums": albums }))
 }
 

@@ -128,10 +128,74 @@ pub async fn get_all_tracks(catalog: &CatalogMap, nasne_ip: Option<&str>) -> Vec
         .collect()
 }
 
-pub async fn aggregate_artists(catalog: &CatalogMap, nasne_ip: Option<&str>) -> Vec<ArtistSummary> {
+struct TrackFilter<'a> {
+    artist: Option<&'a str>,
+    album: Option<&'a str>,
+    format: Option<String>,
+    terms: Vec<String>,
+}
+
+impl<'a> TrackFilter<'a> {
+    fn new(
+        artist: Option<&'a str>,
+        album: Option<&'a str>,
+        format: Option<&str>,
+        query: Option<&str>,
+    ) -> Self {
+        let terms = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|q| q.split_whitespace().map(String::from).collect())
+            .unwrap_or_default();
+        Self {
+            artist: artist.filter(|s| !s.is_empty()),
+            album: album.filter(|s| !s.is_empty()),
+            format: format
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty()),
+            terms,
+        }
+    }
+
+    fn matches(&self, t: &Track) -> bool {
+        if let Some(target_artist) = self.artist {
+            if t.artist_display() != target_artist {
+                return false;
+            }
+        }
+        if let Some(target_album) = self.album {
+            if t.album_display() != target_album {
+                return false;
+            }
+        }
+        if let Some(target_fmt) = self.format.as_deref() {
+            if !t.format.eq_ignore_ascii_case(target_fmt) {
+                return false;
+            }
+        }
+        if !self.terms.is_empty() {
+            let hay = format!("{} {} {} {}", t.title, t.artist, t.album, t.format).to_lowercase();
+            if !self.terms.iter().all(|term| hay.contains(term.as_str())) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub async fn aggregate_artists(
+    catalog: &CatalogMap,
+    nasne_ip: Option<&str>,
+    format_filter: Option<&str>,
+    query: Option<&str>,
+) -> Vec<ArtistSummary> {
     let guard = catalog.read().await;
+    let filter = TrackFilter::new(None, None, format_filter, query);
     let mut map: HashMap<&str, (usize, HashSet<&str>)> = HashMap::new();
     for t in collect_track_refs(&guard, nasne_ip) {
+        if !filter.matches(t) {
+            continue;
+        }
         let entry = map
             .entry(t.artist_display())
             .or_insert_with(|| (0, HashSet::new()));
@@ -154,15 +218,15 @@ pub async fn aggregate_albums(
     catalog: &CatalogMap,
     nasne_ip: Option<&str>,
     artist_filter: Option<&str>,
+    format_filter: Option<&str>,
+    query: Option<&str>,
 ) -> Vec<AlbumSummary> {
     let guard = catalog.read().await;
-    let artist_filter = artist_filter.filter(|s| !s.is_empty());
+    let filter = TrackFilter::new(artist_filter, None, format_filter, query);
     let mut map: HashMap<&str, (&str, usize)> = HashMap::new();
     for t in collect_track_refs(&guard, nasne_ip) {
-        if let Some(target_artist) = artist_filter {
-            if t.artist_display() != target_artist {
-                continue;
-            }
+        if !filter.matches(t) {
+            continue;
         }
         let entry = map
             .entry(t.album_display())
@@ -181,6 +245,7 @@ pub async fn aggregate_albums(
     albums
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn query_tracks(
     catalog: &CatalogMap,
     nasne_ip: Option<&str>,
@@ -192,41 +257,14 @@ pub async fn query_tracks(
     limit: usize,
 ) -> (usize, Vec<Track>) {
     let guard = catalog.read().await;
-    let artist_filter = artist_filter.filter(|s| !s.is_empty());
-    let album_filter = album_filter.filter(|s| !s.is_empty());
-    let format_filter = format_filter
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let query_lower = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let terms: Vec<&str> = query_lower
-        .as_deref()
-        .map(|q| q.split_whitespace().collect())
-        .unwrap_or_default();
+    let filter = TrackFilter::new(artist_filter, album_filter, format_filter, query);
 
     let mut total = 0usize;
     let mut page = Vec::with_capacity(limit.min(200));
 
     for t in collect_track_refs(&guard, nasne_ip) {
-        if let Some(target_artist) = artist_filter {
-            if t.artist_display() != target_artist {
-                continue;
-            }
-        }
-        if let Some(target_album) = album_filter {
-            if t.album_display() != target_album {
-                continue;
-            }
-        }
-        if let Some(target_fmt) = format_filter.as_deref() {
-            if !t.format.eq_ignore_ascii_case(target_fmt) {
-                continue;
-            }
-        }
-        if !terms.is_empty() {
-            let hay = format!("{} {} {} {}", t.title, t.artist, t.album, t.format).to_lowercase();
-            if !terms.iter().all(|term| hay.contains(term)) {
-                continue;
-            }
+        if !filter.matches(t) {
+            continue;
         }
         if total >= offset && page.len() < limit {
             page.push(t.clone());
@@ -467,5 +505,56 @@ pub fn index_all_nasnes(catalog: &CatalogMap, client: &reqwest::Client) {
         tokio::spawn(async move {
             index_nasne(cat, cli, ip_owned).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, title: &str, artist: &str, album: &str, format: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            nasne_ip: NASNES[0].0.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration: "03:00".to_string(),
+            format: format.to_string(),
+            url: format!("http://example/{id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_faceted_artist_and_album_aggregation() {
+        let catalog = create_catalog();
+        {
+            let mut guard = catalog.write().await;
+            let entry = guard.get_mut(NASNES[0].0).unwrap();
+            entry.tracks = vec![
+                sample_track("1", "Night Drive", "Artist A", "Album Alpha", "FLAC"),
+                sample_track("2", "Morning Sun", "Artist A", "Album Beta", "MP3"),
+                sample_track("3", "Night Sky", "Artist B", "Album Gamma", "FLAC"),
+            ];
+        }
+
+        // Search query "night" narrows artists & albums to matching tracks
+        let artists = aggregate_artists(&catalog, None, None, Some("night")).await;
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].name, "Artist A");
+        assert_eq!(artists[0].track_count, 1);
+        assert_eq!(artists[1].name, "Artist B");
+        assert_eq!(artists[1].track_count, 1);
+
+        // Format filter "MP3" narrows to Artist A / Album Beta only
+        let mp3_artists = aggregate_artists(&catalog, None, Some("MP3"), None).await;
+        assert_eq!(mp3_artists.len(), 1);
+        assert_eq!(mp3_artists[0].name, "Artist A");
+
+        // Album aggregation with query + artist filter
+        let albums = aggregate_albums(&catalog, None, Some("Artist A"), Some("FLAC"), Some("night")).await;
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].name, "Album Alpha");
+        assert_eq!(albums[0].track_count, 1);
     }
 }
