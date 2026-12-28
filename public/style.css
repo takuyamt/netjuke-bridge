@@ -640,11 +640,15 @@ button, select, input { font: inherit; color: inherit; }
 .state-pill {
   font-size: 10px;
   font-weight: 800;
-  padding: 1px 6px;
+  padding: 1px 4px;
+  width: 72px;
+  text-align: center;
+  white-space: nowrap;
   border-radius: 4px;
   letter-spacing: 0.04em;
   background: var(--sub);
   color: var(--muted);
+  border: 1px solid transparent;
   flex: none;
 }
 .state-pill.playing { background: var(--accent); color: #fff; }
