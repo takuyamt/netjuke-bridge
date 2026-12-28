@@ -327,6 +327,8 @@ async function pollStatus() {
     }
 
     document.getElementById('shuffleStateLabel').textContent = s.shuffle ? 'ON' : 'OFF';
+    const repEl = document.getElementById('repeatStateLabel');
+    if (repEl) repEl.textContent = fmtRepeatLabel(s.repeatMode);
     const volSlider = document.getElementById('volSlider');
     if (volSlider && document.activeElement !== volSlider) {
       volSlider.value = s.volume;
@@ -664,6 +666,12 @@ async function ctrl(action) {
       currentStatus.shuffle = !currentStatus.shuffle;
       document.getElementById('shuffleStateLabel').textContent = currentStatus.shuffle ? 'ON' : 'OFF';
       showToast(`🔀 シャッフル ${currentStatus.shuffle ? 'ON' : 'OFF'}`);
+    } else if (action === 'repeat') {
+      const next = nextRepeatMode(currentStatus.repeatMode);
+      currentStatus.repeatMode = next;
+      const repEl = document.getElementById('repeatStateLabel');
+      if (repEl) repEl.textContent = fmtRepeatLabel(next);
+      showToast(`🔁 リピート ${fmtRepeatLabel(next)}`);
     }
   }
   try {
@@ -712,6 +720,18 @@ async function setNormMode(mode) {
   } finally {
     pollStatus();
   }
+}
+
+function fmtRepeatLabel(mode) {
+  if (mode === 'all') return '全曲';
+  if (mode === 'one') return '1曲';
+  return 'OFF';
+}
+
+function nextRepeatMode(mode) {
+  if (mode === 'off' || !mode) return 'all';
+  if (mode === 'all') return 'one';
+  return 'off';
 }
 
 function fmtVolLabel(v) {

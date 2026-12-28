@@ -39,6 +39,40 @@ impl PlayerState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        }
+    }
+
+    pub fn parse_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(RepeatMode::Off),
+            "all" => Some(RepeatMode::All),
+            "one" => Some(RepeatMode::One),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedClientInfo {
@@ -71,6 +105,7 @@ struct PlayerInner {
     last_applied_gain: f64,
     dither_rng: DitherRng,
     shuffle: bool,
+    repeat_mode: RepeatMode,
     norm_mode: NormMode,
     active_track_norm_mode: NormMode,
     norm_target_lufs: f64,
@@ -95,6 +130,7 @@ pub struct PlayerSnapshot {
     pub elapsed_sec: u64,
     pub volume_pct: u32,
     pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
     pub norm_mode: NormMode,
     pub norm_target_lufs: f64,
     pub queue: Vec<Track>,
@@ -147,6 +183,7 @@ impl AudioEngine {
                 last_applied_gain: 1.0,
                 dither_rng: DitherRng::new(0x5eed_cafe_beef_1234),
                 shuffle: false,
+                repeat_mode: RepeatMode::Off,
                 norm_mode: init_norm_mode,
                 active_track_norm_mode: init_norm_mode,
                 norm_target_lufs: init_norm_target,
@@ -194,6 +231,7 @@ impl AudioEngine {
             elapsed_sec: guard.elapsed_bytes / (self.cfg.byte_rate as u64),
             volume_pct: guard.volume_pct.round() as u32,
             shuffle: guard.shuffle,
+            repeat_mode: guard.repeat_mode,
             norm_mode: guard.norm_mode,
             norm_target_lufs: guard.norm_target_lufs,
             queue: guard.queue.iter().take(50).cloned().collect(),
@@ -358,11 +396,24 @@ impl AudioEngine {
         }
     }
 
-    pub async fn play_next(self: &Arc<Self>) {
-        let (next_from_queue, is_shuffle) = {
+    pub async fn play_next(self: &Arc<Self>, auto_advance: bool) {
+        let (repeat_one_track, next_from_queue, is_shuffle) = {
             let mut guard = lock_or_recover(&self.inner);
-            (guard.queue.pop_front(), guard.shuffle)
+            if auto_advance && guard.repeat_mode == RepeatMode::One {
+                (guard.current_track.clone(), None, false)
+            } else {
+                if guard.repeat_mode == RepeatMode::All {
+                    if let Some(cur) = guard.current_track.clone() {
+                        guard.queue.push_back(cur);
+                    }
+                }
+                (None, guard.queue.pop_front(), guard.shuffle)
+            }
         };
+        if let Some(cur) = repeat_one_track {
+            self.play_track(cur, false);
+            return;
+        }
         if let Some(next) = next_from_queue {
             self.play_track(next, true);
             return;
@@ -439,6 +490,11 @@ impl AudioEngine {
         guard.shuffle = shuffle.unwrap_or(!guard.shuffle);
     }
 
+    pub fn set_repeat_mode(&self, mode: Option<RepeatMode>) {
+        let mut guard = lock_or_recover(&self.inner);
+        guard.repeat_mode = mode.unwrap_or_else(|| guard.repeat_mode.cycle());
+    }
+
     pub fn set_queue(&self, tracks: Vec<Track>) {
         let mut guard = lock_or_recover(&self.inner);
         guard.queue = tracks.into();
@@ -460,7 +516,7 @@ impl AudioEngine {
             guard.state == PlayerState::Stopped
         };
         if should_start {
-            self.play_next().await;
+            self.play_next(false).await;
         } else {
             self.prefetch_next_youtube_in_queue();
         }
@@ -967,7 +1023,7 @@ impl AudioEngine {
                 if trigger_next {
                     let eng = Arc::clone(&engine);
                     tokio::spawn(async move {
-                        eng.play_next().await;
+                        eng.play_next(true).await;
                     });
                 }
             }
