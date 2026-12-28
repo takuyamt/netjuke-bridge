@@ -425,6 +425,7 @@ button, select, input { font: inherit; color: inherit; }
   line-height: 1.35;
 }
 .item.cur .item-title { color: var(--accent); }
+.item.cur .item-title::before { content: "🔊 "; }
 .item-sub {
   font-size: 12px;
   color: var(--muted);

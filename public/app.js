@@ -26,6 +26,8 @@ let lastIndexedTotal = 0;
 let activeTab = 'library';
 let lastMainTab = 'library';
 let activeQueueView = 'next';
+let lastQueueRenderKey = '';
+let lastHistoryRenderKey = '';
 let activeYtView = 'bm';
 
 let statusSeq = 0;
@@ -459,7 +461,7 @@ async function loadTracks(offset = 0) {
     return `
       <div class="item ${isCur ? 'cur' : ''}" onclick="playFromList(${idx})">
         <div class="item-meta">
-          <div class="item-title">${isCur ? '🔊 ' : ''}${esc(t.title)}</div>
+          <div class="item-title">${esc(t.title)}</div>
           <div class="item-sub">
             <span style="overflow:hidden;text-overflow:ellipsis;">${esc(t.artist)}${t.album ? ' — ' + esc(t.album) : ''}</span>
             <span class="${fmtClass}">${esc(t.format)}</span>
@@ -555,6 +557,9 @@ function renderQueue(queue, totalCount) {
   document.getElementById('qNextCount').textContent = String(totalCount);
   const el = document.getElementById('queueList');
   if (!el) return;
+  const key = queue.map(t => `${t.id || t.url || ''}:${t.title || ''}`).join('|');
+  if (key === lastQueueRenderKey && el.childElementCount > 0) return;
+  lastQueueRenderKey = key;
   if (!queue.length) {
     el.innerHTML = '<div class="empty-msg">キューは空です</div>';
     return;
@@ -576,6 +581,9 @@ function renderQueue(queue, totalCount) {
 function renderHistory(history) {
   const el = document.getElementById('histList');
   if (!el) return;
+  const key = history.map(t => `${t.id || t.url || ''}:${t.title || ''}`).join('|');
+  if (key === lastHistoryRenderKey && el.childElementCount > 0) return;
+  lastHistoryRenderKey = key;
   if (!history.length) {
     el.innerHTML = '<div class="empty-msg">再生履歴はまだありません</div>';
     return;
