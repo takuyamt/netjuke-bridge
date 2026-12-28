@@ -391,9 +391,7 @@ impl AudioEngine {
         guard.pcm_buf.extend(&pcm_s16be[..aligned_len]);
         if guard.pcm_buf.len() > live_cap {
             let excess = ((guard.pcm_buf.len() - live_cap) / FRAME_BYTES) * FRAME_BYTES;
-            for _ in 0..excess {
-                guard.pcm_buf.pop_front();
-            }
+            guard.pcm_buf.drain(..excess);
         }
         true
     }

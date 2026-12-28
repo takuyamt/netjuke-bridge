@@ -193,6 +193,7 @@ struct ActiveSession {
     crypto: Option<StreamCrypto>,
     live_gen: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
+    saved_volume_pct: Option<f64>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -203,6 +204,7 @@ impl ActiveSession {
             crypto: None,
             live_gen: Arc::new(AtomicU64::new(0)),
             flush_notify: Arc::new(Notify::new()),
+            saved_volume_pct: None,
             tasks: Vec::new(),
         }
     }
@@ -214,6 +216,9 @@ impl ActiveSession {
         let gen = self.live_gen.swap(0, Ordering::SeqCst);
         if gen != 0 {
             audio.stop_live_source(gen);
+        }
+        if let Some(prev_vol) = self.saved_volume_pct.take() {
+            audio.set_volume(prev_vol);
         }
     }
 }
@@ -292,6 +297,7 @@ async fn handle_rtsp_client(
             }
         }
 
+        let mut status_line = "RTSP/1.0 200 OK";
         let mut close_after = false;
 
         match method.as_str() {
@@ -318,6 +324,7 @@ async fn handle_rtsp_client(
                     }
                     Err(err) => {
                         eprintln!("[AirPlay] ANNOUNCE parse error: {err}");
+                        status_line = "RTSP/1.0 400 Bad Request";
                     }
                 }
             }
@@ -396,6 +403,10 @@ async fn handle_rtsp_client(
                     let text = String::from_utf8_lossy(&body);
                     if cfg.airplay_sync_volume {
                         if let Some(vol_db) = parse_airplay_volume_db(&text) {
+                            if session.saved_volume_pct.is_none() {
+                                session.saved_volume_pct =
+                                    Some(f64::from(audio.snapshot().volume_pct));
+                            }
                             let pct = airplay_db_to_volume_pct(vol_db);
                             audio.set_volume(pct);
                         }
@@ -421,7 +432,7 @@ async fn handle_rtsp_client(
             }
         }
 
-        let mut resp = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/130.14\r\n");
+        let mut resp = format!("{status_line}\r\nCSeq: {cseq}\r\nServer: AirTunes/130.14\r\n");
         for (k, v) in extra_headers {
             resp.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -532,7 +543,11 @@ async fn run_rtp_audio_loop(
                     decrypt_raop_payload(&c.key, &c.iv, &mut payload);
                 }
 
-                if expected_seq.is_none() {
+                if let Some(exp) = expected_seq {
+                    if !should_accept_rtp_seq(seq, exp, &reorder) {
+                        continue;
+                    }
+                } else {
                     expected_seq = Some(seq);
                 }
                 reorder.insert(seq, payload);
@@ -551,8 +566,9 @@ async fn run_rtp_audio_loop(
                         }
                         expected_seq = Some(exp.wrapping_add(1));
                     } else if reorder.len() >= JITTER_PACKETS {
-                        // Missing packet exceeded jitter window -> advance to earliest buffered seq
+                        // Missing packet exceeded jitter window -> advance to earliest future buffered seq
                         let next_avail = find_earliest_seq(&reorder, exp);
+                        reorder.retain(|&k, _| k.wrapping_sub(next_avail) < 0x8000);
                         expected_seq = Some(next_avail);
                     } else {
                         break;
@@ -563,9 +579,21 @@ async fn run_rtp_audio_loop(
     }
 }
 
+fn should_accept_rtp_seq(seq: u16, expected: u16, reorder: &BTreeMap<u16, Vec<u8>>) -> bool {
+    let delta = seq.wrapping_sub(expected);
+    if delta >= 0x8000 {
+        return false; // Late / past packet
+    }
+    if reorder.contains_key(&seq) {
+        return false; // Duplicate packet
+    }
+    true
+}
+
 fn find_earliest_seq(map: &BTreeMap<u16, Vec<u8>>, base: u16) -> u16 {
     map.keys()
         .copied()
+        .filter(|&k| k.wrapping_sub(base) < 0x8000)
         .min_by_key(|&k| k.wrapping_sub(base))
         .unwrap_or(base)
 }
@@ -901,5 +929,25 @@ mod tests {
         assert_eq!(airplay_db_to_volume_pct(0.0), 100.0);
         assert_eq!(airplay_db_to_volume_pct(-24.0), 50.0);
         assert_eq!(parse_airplay_volume_db("volume: -12.5\r\n"), Some(-12.5));
+    }
+
+    #[test]
+    fn test_rtp_seq_guard_and_wraparound() {
+        let mut reorder: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        // Normal & future packets accepted
+        assert!(should_accept_rtp_seq(100, 100, &reorder));
+        assert!(should_accept_rtp_seq(105, 100, &reorder));
+        // Past packet rejected
+        assert!(!should_accept_rtp_seq(99, 100, &reorder));
+        // Wraparound across u16::MAX
+        assert!(should_accept_rtp_seq(2, 65534, &reorder));
+        assert!(!should_accept_rtp_seq(65533, 65534, &reorder));
+        // Duplicate rejected
+        reorder.insert(102, vec![1]);
+        assert!(!should_accept_rtp_seq(102, 100, &reorder));
+        // Earliest future seq ignores stale entries
+        reorder.insert(95, vec![0]);
+        reorder.insert(104, vec![2]);
+        assert_eq!(find_earliest_seq(&reorder, 100), 102);
     }
 }
