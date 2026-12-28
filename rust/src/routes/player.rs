@@ -32,6 +32,7 @@ pub async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "normTargetLufs": snap.norm_target_lufs,
         "queue": snap.queue,
         "queueCount": snap.queue_count,
+        "history": snap.history,
         "automation": st.automation.get_status(),
         "remoReady": st.remo.is_ready(false),
         "remoConfigured": st.remo.is_configured(),
@@ -94,6 +95,44 @@ pub async fn api_queue_add(
 
 pub async fn api_queue_clear(State(st): State<Arc<AppState>>) -> Json<Value> {
     st.audio.clear_queue();
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+pub struct QueueRemoveBody {
+    index: Option<usize>,
+}
+
+pub async fn api_queue_remove(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<QueueRemoveBody>,
+) -> (StatusCode, Json<Value>) {
+    let Some(index) = body.index else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing index");
+    };
+    let count = st.audio.remove_queue_at(index);
+    (StatusCode::OK, Json(json!({ "ok": true, "queueCount": count })))
+}
+
+#[derive(Deserialize)]
+pub struct QueueMoveBody {
+    from: Option<usize>,
+    to: Option<usize>,
+}
+
+pub async fn api_queue_move(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<QueueMoveBody>,
+) -> (StatusCode, Json<Value>) {
+    let (Some(from), Some(to)) = (body.from, body.to) else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing from/to");
+    };
+    let count = st.audio.move_queue_item(from, to);
+    (StatusCode::OK, Json(json!({ "ok": true, "queueCount": count })))
+}
+
+pub async fn api_history_clear(State(st): State<Arc<AppState>>) -> Json<Value> {
+    st.audio.clear_history();
     Json(json!({ "ok": true }))
 }
 

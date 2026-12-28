@@ -8,195 +8,293 @@
 <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-<div class="container">
-  <header>
-    <h1>
-      <span class="brand-tag">NETJUKE</span>
-      <span>Netjuke-Bridge</span>
-      <span class="sub-model">NAS-D55HD Controller</span>
-    </h1>
-    <div class="header-right">
-      <div id="connBadge" class="badge">NAS-D55HD 未接続</div>
-      <button id="powerOffBtn" class="btn-sm danger-outline" onclick="powerOffNetjuke()" title="NAS-D55HD の電源OFF信号を送信">⏻ 電源OFF</button>
-      <button id="themeBtn" class="btn-sm" onclick="toggleTheme()" title="ライト／ダーク切替">🌙 ダーク</button>
-      <button class="btn-sm" onclick="openRemoModal()">⚙ Remo設定</button>
+<div class="app">
+  <header class="hdr">
+    <div class="brand">
+      <small>NETJUKE</small>
+      <span>Bridge</span>
     </div>
+    <div class="grow"></div>
+    <button id="connBadge" class="conn-chip" onclick="openConnSheet()" title="接続・自動起動メニュー">
+      <span class="dot"></span>
+      <span id="connTxt">未接続</span>
+    </button>
+    <button id="setBtn" class="icon-btn" onclick="switchTab('settings')" title="設定">⚙</button>
+    <button id="powerOffBtn" class="icon-btn power" onclick="powerOffNetjuke()" title="NAS-D55HD の電源OFF信号を送信" aria-label="電源OFF">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2v10" />
+        <path d="M18.4 6.6a9 9 0 1 1-12.8 0" />
+      </svg>
+    </button>
   </header>
 
-  <div id="autoBanner" class="auto-banner">
-    <span id="autoBannerText"></span>
-    <div style="display:flex;gap:6px;">
-      <button id="autoCancelBtn" class="btn-sm" onclick="cancelAutomation()">✕ キャンセル</button>
-      <button id="autoDismissBtn" class="btn-sm" onclick="dismissAutoBanner()">閉じる</button>
-    </div>
-  </div>
-
-  <div id="noticeBanner" class="auto-banner" role="status" aria-live="polite">
-    <span id="noticeBannerText"></span>
-    <div style="display:flex;gap:6px;">
-      <button class="btn-sm" onclick="dismissNoticeBanner()">閉じる</button>
-    </div>
-  </div>
-
-  <div id="connectHint" class="hint">
-    <div class="auto-opts">
-      <button id="autoPowerBtn" class="btn-sm primary" onclick="startAutomation(false)">⚡ 電源ONして接続</button>
-      <button id="autoDlnaBtn" class="btn-sm" onclick="startAutomation(true)">📡 電源ON済・DLNA接続のみ</button>
-      <label class="toggle-label">
-        未接続時の選曲:
-        <select id="autoBootMode" onchange="saveAutoBootPref()" style="padding:4px 8px;font-size:0.8rem;">
-          <option value="off">自動起動しない</option>
-          <option value="dlna_only">DLNA接続のみ（電源ON済向け）</option>
-          <option value="power_and_dlna">電源ON＋DLNA接続（トグル電源注意）</option>
-        </select>
-      </label>
-    </div>
-    <details>
-      <summary>手動で接続する場合の手順を表示</summary>
-      <div class="hint-guide">
-        NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。
+  <main class="main">
+    <div id="autoBanner" class="banner">
+      <span id="autoBannerText"></span>
+      <div class="banner-acts">
+        <button id="autoCancelBtn" class="btn sm" onclick="cancelAutomation()">✕ キャンセル</button>
+        <button id="autoDismissBtn" class="btn sm" onclick="dismissAutoBanner()">閉じる</button>
       </div>
-    </details>
-  </div>
+    </div>
 
-  <div class="card now-playing">
-    <div class="track-info">
-      <div class="track-title-wrap">
-        <div class="track-title-row">
-          <span id="npStatePill" class="state-pill">STOPPED</span>
-          <span id="npTitle" class="track-title">停止中</span>
+    <div id="noticeBanner" class="banner" role="status" aria-live="polite">
+      <span id="noticeBannerText"></span>
+      <div class="banner-acts">
+        <button class="btn sm" onclick="dismissNoticeBanner()">閉じる</button>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab on" data-t="library" role="tab" onclick="switchTab('library')">💿 ライブラリ</button>
+      <button class="tab" data-t="youtube" role="tab" onclick="switchTab('youtube')">▶ YouTube<span id="ytBmCount" class="tab-n">0</span></button>
+      <button class="tab" data-t="queue" role="tab" onclick="switchTab('queue')">≡ キュー<span id="queueTabCount" class="tab-n">0</span></button>
+    </nav>
+
+    <!-- Library -->
+    <section id="panel-library" class="panel on">
+      <div class="card">
+        <div class="search-row">
+          <input id="searchInput" type="text" placeholder="曲名・アーティスト・アルバムで検索..." oninput="debouncedSearch()" />
         </div>
-        <div id="npSub" class="track-sub">下のリストから曲を選んで再生してください</div>
+        <div class="filter-chips-row">
+          <select id="artistSelect" class="chip-select" onchange="onArtistChange()" aria-label="アーティスト絞り込み">
+            <option value="">👤 アーティスト</option>
+          </select>
+          <select id="albumSelect" class="chip-select" onchange="onAlbumChange()" aria-label="アルバム絞り込み">
+            <option value="">💿 アルバム</option>
+          </select>
+          <button id="detailToggleBtn" class="fchip" onclick="toggleLibDetail()">⚙ 詳細 ▾</button>
+        </div>
+        <div id="libDetailPanel" class="detail-panel" style="display:none;">
+          <div class="detail-row">
+            <span class="detail-lbl">nasne:</span>
+            <div class="chip-scroll" id="nasneChips">
+              <button class="fchip on" data-nasne="all" onclick="selectNasne('all')">すべて</button>
+              <button class="fchip" data-nasne="192.168.11.4" onclick="selectNasne('192.168.11.4')">nasne-1</button>
+              <button class="fchip" data-nasne="192.168.11.5" onclick="selectNasne('192.168.11.5')">nasne-2</button>
+            </div>
+          </div>
+          <div class="detail-row">
+            <span class="detail-lbl">形式:</span>
+            <div class="chip-scroll" id="formatChips">
+              <button class="fchip on" data-fmt="" onclick="selectFormat('')">すべて</button>
+              <button class="fchip" data-fmt="FLAC" onclick="selectFormat('FLAC')">FLAC</button>
+              <button class="fchip" data-fmt="AAC" onclick="selectFormat('AAC')">AAC</button>
+              <button class="fchip" data-fmt="MP3" onclick="selectFormat('MP3')">MP3</button>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <button class="btn sm" onclick="clearFilters()">✕ 絞り込み解除</button>
+          </div>
+        </div>
+        <div class="meta-line">
+          <span id="resultCount">読み込み中...</span>
+          <button class="btn primary sm" onclick="playAllVisible()">▶ 表示中をすべて再生</button>
+        </div>
+        <div id="trackList" class="item-list"></div>
+        <div class="pager">
+          <button id="prevPageBtn" class="btn sm" onclick="changePage(-1)">←</button>
+          <span id="pageInfo" class="pager-info">1 / 1</span>
+          <button id="nextPageBtn" class="btn sm" onclick="changePage(1)">→</button>
+        </div>
       </div>
-      <div id="npTime" class="dur">00:00</div>
-    </div>
-    <div class="progress-wrap" aria-hidden="true">
-      <div id="npProgress" class="progress-fill"></div>
-    </div>
-    <div class="controls">
-      <button onclick="ctrl('prev')">⏮ 前</button>
-      <button id="playPauseBtn" class="primary" onclick="togglePlayPause()">▶ 再生</button>
-      <button onclick="ctrl('next')">⏭ 次</button>
-      <button onclick="ctrl('stop')">⏹ 停止</button>
-      <button id="shuffleBtn" onclick="ctrl('shuffle')">🔀 シャッフル</button>
-      <button onclick="shufflePlay()">🎲 おまかせ再生</button>
-      <div class="vol-wrap">
-        <span>🔊</span>
-        <input id="volSlider" type="range" min="0" max="100" value="100" oninput="setVol(this.value)" />
-        <span id="volVal" style="min-width:92px;text-align:right;font-variant-numeric:tabular-nums;">100% (0.0dB)</span>
+    </section>
+
+    <!-- YouTube -->
+    <section id="panel-youtube" class="panel">
+      <div class="card">
+        <div class="search-row">
+          <input id="ytUrlInput" type="text" placeholder="キーワード検索 または URL を貼り付け..." oninput="onYoutubeInputChange()" onkeydown="if(event.key==='Enter') onYoutubeInputSubmit()" />
+          <button id="ytSearchBtn" class="btn primary" onclick="onYoutubeInputSubmit()" title="検索 / URL再生">🔍</button>
+        </div>
+        <div id="ytUrlActions" class="yt-url-actions" style="display:none;">
+          <button id="ytPlayBtn" class="btn primary sm" onclick="playYoutube()">▶ 再生</button>
+          <button id="ytQueueBtn" class="btn sm" onclick="queueYoutube()">+キュー</button>
+          <button id="ytBookmarkBtn" class="btn sm" onclick="addYoutubeBookmark()">★ 保存</button>
+          <input id="ytTitleInput" type="text" class="yt-title-input" placeholder="ブックマーク名（空欄で自動取得）" />
+        </div>
+        <div id="ytStatus" class="yt-status"></div>
+        <div class="chip-scroll">
+          <button id="ytSubBmBtn" class="fchip on" onclick="switchYtView('bm')">★ ブックマーク <span id="ytSubBmCount">0</span></button>
+          <button id="ytSubResBtn" class="fchip" onclick="switchYtView('res')">🔍 検索結果 <span id="ytSubResCount">0</span></button>
+        </div>
+        <div id="ytBookmarkList" class="item-list"></div>
+        <div id="ytSearchList" class="item-list" style="display:none;"></div>
       </div>
-    </div>
-    <div class="hw-vol-bar" title="NAS-D55HD 本体の音量（Nature Remo 2 経由・Remo設定で学習）">
-      <button id="hwVolDownBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_down')" title="本体音量を下げる（Remo設定で vol_down を学習）" disabled>−</button>
-      <span class="hw-vol-label">本体音量</span>
-      <button id="hwVolUpBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_up')" title="本体音量を上げる（Remo設定で vol_up を学習）" disabled>＋</button>
-      <div class="hw-vol-spacer"></div>
-      <button id="hwMuteBtn" class="hw-mute-btn" onclick="sendHwVolume('mute')" title="本体消音（Remo設定で mute を学習）" disabled>🔇 消音</button>
-    </div>
-    <div class="queue-bar">
-      <span id="queueInfo">キュー: 0 曲</span>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <label class="toggle-label" title="次の曲から反映されます">
-          音量揃え:
-          <select id="normModeSelect" onchange="setNormMode(this.value)" style="padding:4px 8px;font-size:0.78rem;">
-            <option value="loudnorm">標準 (loudnorm -16LUFS)</option>
-            <option value="dynaudnorm">動画・トーク (dynaudnorm)</option>
+    </section>
+
+    <!-- Queue + History -->
+    <section id="panel-queue" class="panel">
+      <div class="card">
+        <div class="seg" id="queueSeg">
+          <button id="qSegNext" class="on" onclick="switchQueueView('next')">次に再生 (<span id="qNextCount">0</span>)</button>
+          <button id="qSegHist" onclick="switchQueueView('hist')">🕘 最近再生</button>
+        </div>
+        <div id="queueNextPanel">
+          <div class="list-head">
+            <span class="note">キュー内の曲を再生・並べ替え・削除</span>
+            <button class="btn sm" onclick="clearQueue()">クリア</button>
+          </div>
+          <div id="queueList" class="item-list"></div>
+        </div>
+        <div id="queueHistPanel" style="display:none;">
+          <div class="list-head">
+            <span class="note">nasne・YouTube 共通の再生履歴</span>
+            <button class="btn sm" onclick="clearHistory()">クリア</button>
+          </div>
+          <div id="histList" class="item-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings (opened via header gear) -->
+    <section id="panel-settings" class="panel">
+      <div class="group-title">再生</div>
+      <div class="card set-group">
+        <div class="set-row">
+          <div class="set-lbl">音量揃え<small>次の曲から反映</small></div>
+          <select id="normModeSelect" onchange="setNormMode(this.value)">
+            <option value="loudnorm">標準 (-16LUFS)</option>
+            <option value="dynaudnorm">動画・トーク</option>
             <option value="off">OFF</option>
           </select>
-        </label>
-        <button class="btn-sm" onclick="clearQueue()">キューをクリア</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="source-tabs" role="tablist">
-    <button id="tabBtnNasne" class="source-tab active" role="tab" onclick="switchSourceTab('nasne')">💿 nasne ライブラリ</button>
-    <button id="tabBtnYoutube" class="source-tab" role="tab" onclick="switchSourceTab('youtube')">▶ YouTube <span id="ytBmCount" class="tab-count">0</span></button>
-  </div>
-
-  <div id="tabPanelNasne" class="tab-panel active">
-  <div class="card">
-    <div class="search-bar">
-      <select id="nasneSelect" onchange="onNasneChange()">
-        <option value="all">すべての nasne</option>
-        <option value="192.168.11.4">nasne-1 (192.168.11.4)</option>
-        <option value="192.168.11.5">nasne-2 (192.168.11.5)</option>
-      </select>
-      <input id="searchInput" type="text" placeholder="曲名・アーティスト・アルバム・形式(FLAC/AAC/MP3)で検索..." oninput="debouncedSearch()" />
-      <button onclick="reindex()">🔄 再読込</button>
-    </div>
-    <div class="filter-bar">
-      <select id="artistSelect" onchange="onArtistChange()">
-        <option value="">👤 すべてのアーティスト</option>
-      </select>
-      <select id="albumSelect" onchange="onAlbumChange()">
-        <option value="">💿 すべてのアルバム</option>
-      </select>
-      <button class="btn-sm" onclick="clearFilters()">✕ 絞り込み解除</button>
-      <button class="btn-sm primary" onclick="playAllVisible()">▶ 表示中を連続再生</button>
-    </div>
-    <div class="meta-line">
-      <span id="indexStatus">読み込み中...</span>
-      <span id="resultCount"></span>
-    </div>
-    <div id="trackList" class="track-list"></div>
-    <div style="display:flex;justify-content:center;gap:8px;margin-top:12px;">
-      <button id="prevPageBtn" class="btn-sm" onclick="changePage(-1)">← 前へ</button>
-      <span id="pageInfo" style="font-size:0.85rem;color:var(--muted);align-self:center;font-weight:600;"></span>
-      <button id="nextPageBtn" class="btn-sm" onclick="changePage(1)">次へ →</button>
-    </div>
-  </div>
-  </div>
-
-  <div id="tabPanelYoutube" class="tab-panel">
-    <div class="card">
-      <div class="yt-bar">
-        <span class="yt-tag">▶ YouTube</span>
-        <input id="ytUrlInput" type="text" placeholder="曲名・キーワードで検索、または YouTube URL を貼り付け..." onkeydown="if(event.key==='Enter') onYoutubeInputSubmit()" />
-        <button id="ytSearchBtn" onclick="searchYoutube()">🔍 検索</button>
-        <button id="ytPlayBtn" class="primary" onclick="playYoutube()">▶ 再生</button>
-        <button id="ytQueueBtn" onclick="queueYoutube()">+キュー</button>
-        <button id="ytBookmarkBtn" onclick="addYoutubeBookmark()">★ 保存</button>
-      </div>
-      <div class="yt-title-row">
-        <input id="ytTitleInput" type="text" placeholder="ブックマーク名（空欄なら YouTube から自動取得）" />
-      </div>
-      <div id="ytStatus" class="yt-status"></div>
-
-      <div id="ytSearchSection" style="display:none;">
-        <div class="bm-header">
-          <span id="ytSearchHeader">🔍 検索結果</span>
-          <button class="btn-sm" onclick="clearYoutubeSearch()">✕ 閉じる</button>
         </div>
-        <div id="ytSearchList" class="track-list"></div>
-      </div>
-
-      <div class="bm-header">
-        <span>★ ブックマーク</span>
-        <button id="ytSaveCurrentBtn" class="btn-sm" style="display:none;" onclick="bookmarkCurrentYoutube()">★ 再生中の YouTube を保存</button>
-      </div>
-      <div id="ytBookmarkList" class="track-list"></div>
-
-      <details class="yt-share-guide">
-        <summary>📱 スマホの「共有」メニューから直接再生する設定（iOS / Android）</summary>
-        <div class="yt-share-guide-body">
-          <p>YouTube アプリの「共有」からコピペなしで直接再生できます（タイトル＋URL の共有テキストをそのまま送信可能）。</p>
-          <p><b>送信先 URL:</b> <code id="ytShortcutEndpoint">http://192.168.11.53:49200/api/youtube/play</code></p>
-          <ul>
-            <li><b>iOS（標準「ショートカット」アプリ）:</b> 新規作成 →「共有シートに表示」を ON（URL / テキスト）→「URL の内容を取得」で <code>POST</code> / 本文 <code>JSON</code> に <code>url</code>＝<code>ショートカットの入力</code>（任意で <code>autoBoot</code>＝<code>true</code>）を設定。</li>
-            <li><b>Android（無料アプリ「HTTP Shortcuts」）:</b> 新規ショートカット → <code>POST</code> / Content-Type <code>application/json</code> / 本文 <code>{"url":"{share_text}"}</code> → 共有テキスト受け取りを ON に設定。</li>
-          </ul>
+        <div class="set-row set-col">
+          <div class="set-vol-head">
+            <div class="set-lbl">デジタル音量<small>通常は 100% 固定推奨</small></div>
+            <span id="volVal" class="vol-num">100% (0.0dB)</span>
+          </div>
+          <input id="volSlider" type="range" min="0" max="100" value="100" oninput="setVol(this.value)" />
         </div>
-      </details>
+      </div>
+
+      <div class="group-title">接続・自動起動</div>
+      <div class="card set-group">
+        <div class="set-row">
+          <div class="set-lbl">未接続時に選曲したら<small>本体を自動で起動・接続</small></div>
+          <select id="autoBootMode" onchange="saveAutoBootPref()">
+            <option value="off">自動起動しない</option>
+            <option value="dlna_only">DLNA接続のみ</option>
+            <option value="power_and_dlna">電源ON＋DLNA</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <div class="set-lbl">Nature Remo 2<small id="remoSummary">設定を開いて学習・確認</small></div>
+          <button class="btn sm" onclick="openRemoModal()">設定 ›</button>
+        </div>
+        <div class="set-row set-col">
+          <details class="set-details">
+            <summary>手動で接続する手順を表示</summary>
+            <div class="set-details-body">
+              NAS-D55HD の「ホームネットワーク」から <b>Netjuke-Bridge</b> → <b>PC Control</b> → <b>Netjuke Live Stream</b> を再生した状態にしておくと、ここで選んだ曲がリアルタイムで鳴ります（MP3 / AAC / FLAC すべて対応）。
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="group-title">表示・その他</div>
+      <div class="card set-group">
+        <div class="set-row">
+          <div class="set-lbl">nasne ライブラリ再読込<small id="indexStatus">読み込み中...</small></div>
+          <button class="btn sm" onclick="reindex()">🔄 再読込</button>
+        </div>
+        <div class="set-row">
+          <div class="set-lbl">テーマ</div>
+          <div class="seg seg-sm">
+            <button id="themeLightBtn" onclick="setTheme('light')">☀ ライト</button>
+            <button id="themeDarkBtn" onclick="setTheme('dark')">🌙 ダーク</button>
+          </div>
+        </div>
+        <div class="set-row set-col">
+          <details class="set-details">
+            <summary>共有メニューから再生する設定（iOS / Android）</summary>
+            <div class="set-details-body">
+              <p>YouTube アプリの「共有」からコピペなしで直接再生できます（タイトル＋URL の共有テキストをそのまま送信可能）。</p>
+              <p><b>送信先 URL:</b> <code id="ytShortcutEndpoint">http://192.168.11.53:49200/api/youtube/play</code></p>
+              <ul>
+                <li><b>iOS（標準「ショートカット」アプリ）:</b> 新規作成 →「共有シートに表示」を ON →「URL の内容を取得」で <code>POST</code> / 本文 <code>JSON</code> に <code>url</code>＝<code>ショートカットの入力</code>（任意で <code>autoBoot</code>＝<code>true</code>）。</li>
+                <li><b>Android（無料アプリ「HTTP Shortcuts」）:</b> 新規ショートカット → <code>POST</code> / Content-Type <code>application/json</code> / 本文 <code>{"url":"{share_text}"}</code> → 共有テキスト受け取りを ON。</li>
+              </ul>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom Sticky Mini-Player (2-row layout) -->
+  <section class="player" id="playerBar">
+    <div class="p-prog-row">
+      <span id="npElapsed" class="p-time">00:00</span>
+      <div class="progress-wrap" aria-hidden="true">
+        <div id="npProgress" class="progress-fill"></div>
+      </div>
+      <span id="npDuration" class="p-time">--:--</span>
     </div>
+    <div class="p-info">
+      <div class="p-title-line">
+        <span id="npStatePill" class="state-pill">STOPPED</span>
+        <span id="npTitle" class="p-title">停止中</span>
+      </div>
+      <div id="npSub" class="p-sub">リストから曲を選んで再生してください</div>
+    </div>
+    <div class="tp">
+      <button title="前の曲" onclick="ctrl('prev')">⏮</button>
+      <button id="playPauseBtn" class="main-btn" title="再生 / 一時停止" onclick="togglePlayPause()">▶</button>
+      <button title="次の曲" onclick="ctrl('next')">⏭</button>
+      <button title="本体音量" onclick="togglePop('volPop')">🔊</button>
+      <button title="その他" onclick="togglePop('morePop')">⋯</button>
+    </div>
+
+    <!-- Hardware Volume Popover (Layout B) -->
+    <div id="volPop" class="pop">
+      <h4>本体音量（NAS-D55HD・赤外線）</h4>
+      <div class="hw-vol-bar">
+        <button id="hwVolDownBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_down')" title="本体音量を下げる" disabled>−</button>
+        <span class="hw-vol-label">本体音量</span>
+        <button id="hwVolUpBtn" class="hw-vol-btn" onclick="sendHwVolume('vol_up')" title="本体音量を上げる" disabled>＋</button>
+        <div class="hw-vol-spacer"></div>
+        <button id="hwMuteBtn" class="hw-mute-btn" onclick="sendHwVolume('mute')" title="本体消音" disabled>🔇 消音</button>
+      </div>
+      <div class="note" style="margin-top:8px;">Remo で学習済みのときのみ有効。デジタル音量は右上の「⚙」設定へ。</div>
+    </div>
+
+    <!-- More Menu Popover -->
+    <div id="morePop" class="pop menu">
+      <button id="shuffleMenuBtn" onclick="ctrl('shuffle'); closePops();">
+        <span>🔀 シャッフル</span>
+        <span id="shuffleStateLabel" class="menu-val">OFF</span>
+      </button>
+      <button onclick="shufflePlay(); closePops();">🎲 おまかせ再生</button>
+      <button id="ytSaveCurrentBtn" style="display:none;" onclick="bookmarkCurrentYoutube(); closePops();">★ 再生中の YouTube を保存</button>
+      <button class="danger" onclick="ctrl('stop'); closePops();">⏹ 停止</button>
+    </div>
+  </section>
+</div>
+
+<!-- Connection Bottom Sheet -->
+<div id="connSheet" class="sheet-bg" onclick="if(event.target===this)closeConnSheet()">
+  <div class="sheet">
+    <h3>NAS-D55HD 接続</h3>
+    <div id="connSheetState" class="note">未接続</div>
+    <div id="connSheetOff">
+      <button id="autoPowerBtn" class="big-btn primary" onclick="closeConnSheet(); startAutomation(false)">⚡ 電源ONして接続<small>電源がOFFのとき</small></button>
+      <button id="autoDlnaBtn" class="big-btn" onclick="closeConnSheet(); startAutomation(true)">📡 DLNA接続のみ<small>電源はすでにONのとき</small></button>
+    </div>
+    <div id="connSheetOn" style="display:none;">
+      <button class="big-btn" onclick="closeConnSheet(); startAutomation(true)">📡 再接続<small>音が出ないとき</small></button>
+      <button class="big-btn danger" onclick="closeConnSheet(); powerOffNetjuke()">⏻ 本体の電源をOFF<small>確認ダイアログ付き</small></button>
+    </div>
+    <button class="big-btn center" onclick="closeConnSheet()">閉じる</button>
   </div>
 </div>
 
+<!-- Nature Remo Modal -->
 <div id="remoModal" class="modal-backdrop" onclick="if(event.target===this)closeRemoModal()">
   <div class="modal">
     <h2>
       <span>⚙ Nature Remo 2 自動起動設定</span>
-      <button class="btn-sm" onclick="closeRemoModal()">閉じる</button>
+      <button class="btn sm" onclick="closeRemoModal()">閉じる</button>
     </h2>
     <div class="form-row">
       <label for="remoMode">連携方式</label>
@@ -212,7 +310,7 @@
     <div class="form-row">
       <label for="netjukeIp">NAS-D55HD IP（推奨）</label>
       <input id="netjukeIp" type="text" placeholder="設定すると起動検知が高速化" />
-      <button id="suggestIpBtn" class="btn-sm" style="display:none;" onclick="applySuggestedIp()"></button>
+      <button id="suggestIpBtn" class="btn sm" style="display:none;" onclick="applySuggestedIp()"></button>
     </div>
     <div class="form-row">
       <label for="bootWaitSec">起動待ち最大（秒）</label>
@@ -234,7 +332,7 @@
       </select>
     </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
-      <button class="btn-sm primary" onclick="saveRemoConfig()">設定を保存</button>
+      <button class="btn primary sm" onclick="saveRemoConfig()">設定を保存</button>
     </div>
 
     <div id="remoModeGuide" style="font-size:0.82rem;color:var(--muted);margin-bottom:6px;">
@@ -244,6 +342,8 @@
     <div id="remoModalMsg" class="modal-msg"></div>
   </div>
 </div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script src="/app.js"></script>
 </body>

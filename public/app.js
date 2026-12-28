@@ -1,29 +1,59 @@
+/* ---- Theme ---- */
 function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  const btn = document.getElementById('themeBtn');
-  if (btn) btn.textContent = theme === 'dark' ? '☀️ ライト' : '🌙 ダーク';
+  const t = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', t);
+  document.getElementById('themeLightBtn')?.classList.toggle('on', t === 'light');
+  document.getElementById('themeDarkBtn')?.classList.toggle('on', t === 'dark');
 }
 
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') || 'light';
-  const next = cur === 'dark' ? 'light' : 'dark';
-  localStorage.setItem('netjuke_ui_theme', next);
-  applyTheme(next);
+function setTheme(theme) {
+  const t = theme === 'dark' ? 'dark' : 'light';
+  localStorage.setItem('netjuke_ui_theme', t);
+  applyTheme(t);
 }
 applyTheme(localStorage.getItem('netjuke_ui_theme') || 'light');
 
+/* ---- State ---- */
 let currentStatus = null;
 let currentOffset = 0;
 const pageSize = 100;
 let lastTotal = 0;
 let currentTracks = [];
 let searchTimer = null;
+let selectedNasne = 'all';
+let selectedFormat = '';
+let lastIndexedTotal = 0;
+let activeTab = 'library';
+let lastMainTab = 'library';
+let activeQueueView = 'next';
+let activeYtView = 'bm';
 
+let statusSeq = 0;
+const PAUSE_SETTLE_MS = 3000;
+let pauseSettleUntil = 0;
+let pauseSettleTimer = null;
+const LOAD_SETTLE_MS = 1800;
+let loadSettleUntil = 0;
+let loadSettleTimer = null;
+
+let ytUserMessageSet = false;
+let ytBusy = false;
+let ytLoadingIdx = -1;
+let ytSettlingIdx = -1;
+let ytAutoBootPending = false;
+let ytAutoBootTitle = '';
+let lastPlayedYoutube = null;
+let ytLoadingAction = '';
+let ytLoadingPlayTitle = '';
+let youtubeBookmarks = [];
+let youtubeSearchResults = [];
+
+/* ---- Helpers ---- */
 function fmtSec(s) {
   const sec = Math.max(0, Math.floor(Number(s) || 0));
   const m = Math.floor(sec / 60);
   const r = sec % 60;
-  return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
 function parseDurSec(durStr) {
@@ -41,20 +71,34 @@ function isLosslessFormat(fmt) {
 }
 
 function esc(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-async function api(path, method='GET', body=null) {
+function srcBadge(track) {
+  return track && track.format === 'YOUTUBE'
+    ? '<span class="src-badge">YT</span>'
+    : '<span class="src-badge nasne">nasne</span>';
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('on'), 1600);
+}
+
+async function api(path, method = 'GET', body = null) {
   const opts = { method, headers: {} };
-  if (body) {
+  if (body !== null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
   const r = await fetch(path, opts);
   const text = await r.text();
-  if (!text) {
-    return r.ok ? { ok: true } : { ok: false, error: `HTTP ${r.status}` };
-  }
+  if (!text) return r.ok ? { ok: true } : { ok: false, error: `HTTP ${r.status}` };
   try {
     return JSON.parse(text);
   } catch {
@@ -62,21 +106,81 @@ async function api(path, method='GET', body=null) {
   }
 }
 
-let statusSeq = 0;
+/* ---- Navigation / Popovers / Sheets ---- */
+function switchTab(tab) {
+  if (tab === 'settings' && activeTab === 'settings') {
+    tab = lastMainTab || 'library';
+  }
+  activeTab = tab;
+  if (tab !== 'settings') {
+    lastMainTab = tab;
+  }
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.t === tab));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === `panel-${tab}`));
+  document.getElementById('setBtn')?.classList.toggle('on', tab === 'settings');
+  closePops();
+  if (tab === 'youtube') {
+    loadYoutubeBookmarks();
+  }
+  if (tab !== 'settings') {
+    localStorage.setItem('netjuke_active_tab', tab);
+  }
+}
 
-// Device-side buffer (1-3s) keeps playing after pause; show PAUSING… meanwhile
-const PAUSE_SETTLE_MS = 3000;
-let pauseSettleUntil = 0;
-let pauseSettleTimer = null;
+function initTab() {
+  const saved = localStorage.getItem('netjuke_active_tab');
+  switchTab(saved === 'youtube' || saved === 'queue' ? saved : 'library');
+}
 
-// Keep LOADING… visible while server buffers first PCM or right after YouTube play
-const LOAD_SETTLE_MS = 1800;
-let loadSettleUntil = 0;
-let loadSettleTimer = null;
+function closePops() {
+  document.querySelectorAll('.pop').forEach(p => p.classList.remove('on'));
+}
+
+function togglePop(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const was = el.classList.contains('on');
+  closePops();
+  if (!was) el.classList.add('on');
+}
+
+document.addEventListener('click', e => {
+  if (!e.target.closest('.pop') && !e.target.closest('.tp')) closePops();
+});
+
+function openConnSheet() {
+  document.getElementById('connSheet')?.classList.add('on');
+}
+
+function closeConnSheet() {
+  document.getElementById('connSheet')?.classList.remove('on');
+}
+
+/* ---- Now Playing ---- */
+function setNowPlayingLoadingMessage(npSub, msg) {
+  if (!npSub || npSub.dataset.loadingMsg === msg) return;
+  npSub.dataset.loadingMsg = msg;
+  npSub.innerHTML = `<span class="spinner"></span>${esc(msg)}`;
+}
+
+function showNowPlayingLoading(title) {
+  const pill = document.getElementById('npStatePill');
+  pill.classList.remove('playing', 'paused');
+  pill.classList.add('loading');
+  pill.textContent = 'LOADING…';
+  document.getElementById('npTitle').textContent = title;
+  setNowPlayingLoadingMessage(document.getElementById('npSub'), 'YouTube 音声を読み込み中...');
+  document.getElementById('npElapsed').textContent = '--:--';
+  document.getElementById('npDuration').textContent = '--:--';
+  const prog = document.getElementById('npProgress');
+  if (prog) prog.style.width = '0%';
+}
 
 function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   const pill = document.getElementById('npStatePill');
   const prog = document.getElementById('npProgress');
+  const elapsedEl = document.getElementById('npElapsed');
+  const durEl = document.getElementById('npDuration');
 
   pill.classList.remove('playing', 'paused', 'loading');
   if (state !== 'paused') {
@@ -94,6 +198,7 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   }
   const showAutoBootLoading = ytAutoBootPending && autoRunning && state !== 'playing';
   const showLoading = showAutoBootLoading || (state === 'playing' && (buffering || Date.now() < loadSettleUntil));
+
   if (showAutoBootLoading) {
     pill.textContent = 'BOOTING…';
     pill.classList.add('loading');
@@ -130,6 +235,7 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
   } else {
     pill.textContent = 'STOPPED';
   }
+
   if (!showLoading && ytSettlingIdx >= 0) {
     ytSettlingIdx = -1;
     renderYoutubeBookmarks(youtubeBookmarks);
@@ -140,42 +246,48 @@ function renderNowPlaying(state, track, elapsedSec = 0, buffering = false) {
     document.getElementById('npTitle').textContent = ytAutoBootTitle || 'YouTube';
     const bootMsg = (currentStatus && currentStatus.automation && currentStatus.automation.message) || 'NAS-D55HD を起動しています...';
     setNowPlayingLoadingMessage(npSub, bootMsg);
-    document.getElementById('npTime').textContent = '--:--';
+    elapsedEl.textContent = '--:--';
+    durEl.textContent = '--:--';
     prog.style.width = '0%';
   } else if (track) {
     document.getElementById('npTitle').textContent = track.title;
     if (showLoading) {
       const loadingMsg = track.format === 'YOUTUBE' ? 'YouTube 音声を読み込み中...' : '音声を読み込み中...';
       setNowPlayingLoadingMessage(npSub, loadingMsg);
+      elapsedEl.textContent = '--:--';
+      durEl.textContent = track.duration || '--:--';
     } else {
       delete npSub.dataset.loadingMsg;
-      npSub.textContent = `${track.artist || 'Unknown Artist'} — ${track.album || ''} [${track.format}] (${track.nasneIp})`;
+      const metaParts = [track.artist || 'Unknown Artist'];
+      if (track.album) metaParts.push(track.album);
+      npSub.textContent = metaParts.join(' — ');
+      elapsedEl.textContent = fmtSec(elapsedSec);
+      durEl.textContent = track.duration || '--:--';
     }
-    document.getElementById('npTime').textContent = showLoading ? '--:--' : `${fmtSec(elapsedSec)} / ${track.duration || '--:--'}`;
     const totalSec = parseDurSec(track.duration);
     const pct = totalSec > 0 ? Math.min(100, Math.max(0, (elapsedSec / totalSec) * 100)) : 0;
     prog.style.width = `${pct}%`;
   } else {
     document.getElementById('npTitle').textContent = '停止中';
     delete npSub.dataset.loadingMsg;
-    npSub.textContent = '下のリストから曲を選んで再生してください';
-    document.getElementById('npTime').textContent = '00:00';
+    npSub.textContent = 'リストから曲を選んで再生してください';
+    elapsedEl.textContent = '00:00';
+    durEl.textContent = '--:--';
     prog.style.width = '0%';
   }
 
   const pp = document.getElementById('playPauseBtn');
-  pp.textContent = state === 'playing' ? '⏸ 一時停止' : '▶ 再生';
+  pp.textContent = state === 'playing' ? '⏸' : '▶';
 
   const curId = track ? track.id : null;
-  document.querySelectorAll('#trackList .track-row').forEach((row, idx) => {
+  document.querySelectorAll('#trackList .item').forEach((row, idx) => {
     const t = currentTracks[idx];
     const isCur = Boolean(t && curId && t.id === curId);
-    row.classList.toggle('playing', isCur);
-    const idxEl = row.querySelector('.tr-idx');
-    if (idxEl) idxEl.textContent = isCur ? '♪' : String(currentOffset + idx + 1);
+    row.classList.toggle('cur', isCur);
   });
 }
 
+/* ---- Status polling ---- */
 async function pollStatus() {
   const mySeq = ++statusSeq;
   try {
@@ -183,17 +295,16 @@ async function pollStatus() {
     if (mySeq !== statusSeq) return;
     currentStatus = s;
 
+    const connected = s.connectedClients && s.connectedClients.length > 0;
     const badge = document.getElementById('connBadge');
-    const hint = document.getElementById('connectHint');
-    if (s.connectedClients.length > 0) {
-      badge.textContent = `NAS-D55HD 接続中 (${s.connectedClients.map(c => c.ip).join(', ')})`;
-      badge.classList.add('connected');
-      hint.style.display = 'none';
-    } else {
-      badge.textContent = 'NAS-D55HD 未接続';
-      badge.classList.remove('connected');
-      hint.style.display = 'block';
-    }
+    const connTxt = document.getElementById('connTxt');
+    badge.classList.toggle('connected', connected);
+    connTxt.textContent = connected ? '接続中' : '未接続';
+    document.getElementById('connSheetOn').style.display = connected ? '' : 'none';
+    document.getElementById('connSheetOff').style.display = connected ? 'none' : '';
+    document.getElementById('connSheetState').textContent = connected
+      ? `接続中 · ${s.connectedClients.map(c => c.ip).join(', ')}`
+      : '未接続 · 本体の電源状態に合わせて選択';
 
     updateAutoBanner(s.automation);
     if (!ytLoadingPlayTitle) {
@@ -213,9 +324,10 @@ async function pollStatus() {
       setYtStatus('※ yt-dlp が見つかりません（winget install yt-dlp.yt-dlp または yt-dlp.exe を配置してください）', '');
     }
 
-    document.getElementById('shuffleBtn').classList.toggle('active', s.shuffle);
-    if (document.activeElement !== document.getElementById('volSlider')) {
-      document.getElementById('volSlider').value = s.volume;
+    document.getElementById('shuffleStateLabel').textContent = s.shuffle ? 'ON' : 'OFF';
+    const volSlider = document.getElementById('volSlider');
+    if (volSlider && document.activeElement !== volSlider) {
+      volSlider.value = s.volume;
       document.getElementById('volVal').textContent = fmtVolLabel(s.volume);
     }
     const normSel = document.getElementById('normModeSelect');
@@ -224,18 +336,23 @@ async function pollStatus() {
     }
     if (normSel && typeof s.normTargetLufs === 'number') {
       const opt = normSel.querySelector('option[value="loudnorm"]');
-      if (opt) opt.textContent = `標準 (loudnorm ${s.normTargetLufs}LUFS)`;
+      if (opt) opt.textContent = `標準 (${s.normTargetLufs}LUFS)`;
     }
     updateHwVolumeButtons(s.remoVolKeys);
+    const remoSum = document.getElementById('remoSummary');
+    if (remoSum) {
+      remoSum.textContent = s.remoReady ? '学習済み・利用可能' : (s.remoConfigured ? '一部未学習' : '未設定');
+    }
 
-    const qPreview = s.queue.slice(0, 3).map(t => t.title).join(' → ');
-    document.getElementById('queueInfo').textContent = `キュー: ${s.queueCount} 曲${qPreview ? ' (' + qPreview + ')' : ''}`;
+    renderQueue(s.queue || [], s.queueCount || 0);
+    renderHistory(s.history || []);
 
-    const idxParts = s.nasnes.map(n => `${n.name}: ${n.indexed}/${n.total || '?'}${n.indexing ? ' (読込中...)' : ''}`);
-    document.getElementById('indexStatus').textContent = idxParts.join(' | ');
+    const idxParts = (s.nasnes || []).map(n => `${n.name}: ${n.indexed}/${n.total || '?'}${n.indexing ? '…' : ''}`);
+    const idxEl = document.getElementById('indexStatus');
+    if (idxEl) idxEl.textContent = idxParts.join(' | ');
 
-    const totalIndexed = s.nasnes.reduce((sum, n) => sum + n.indexed, 0);
-    const anyIndexing = s.nasnes.some(n => n.indexing);
+    const totalIndexed = (s.nasnes || []).reduce((sum, n) => sum + n.indexed, 0);
+    const anyIndexing = (s.nasnes || []).some(n => n.indexing);
     const activeEl = document.activeElement;
     const isSelectingFilter = activeEl === document.getElementById('artistSelect') || activeEl === document.getElementById('albumSelect');
 
@@ -252,35 +369,53 @@ async function pollStatus() {
   } catch {}
 }
 
-let lastIndexedTotal = 0;
-
-async function loadArtists() {
-  const nasne = document.getElementById('nasneSelect').value;
-  const sel = document.getElementById('artistSelect');
-  const prev = sel.value;
-  const data = await api(`/api/artists?nasne=${encodeURIComponent(nasne)}`);
-  sel.innerHTML = `<option value="">👤 すべてのアーティスト (${data.artists.length})</option>` +
-    data.artists.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.albumCount}アルバム / ${a.trackCount}曲)</option>`).join('');
-  if (prev && data.artists.some(a => a.name === prev)) sel.value = prev;
+/* ---- Library ---- */
+function toggleLibDetail() {
+  const panel = document.getElementById('libDetailPanel');
+  const open = panel.style.display === 'none';
+  panel.style.display = open ? 'flex' : 'none';
+  document.getElementById('detailToggleBtn')?.classList.toggle('on', open);
 }
 
-async function loadAlbums() {
-  const nasne = document.getElementById('nasneSelect').value;
-  const artist = document.getElementById('artistSelect').value;
-  const sel = document.getElementById('albumSelect');
-  const prev = sel.value;
-  const data = await api(`/api/albums?nasne=${encodeURIComponent(nasne)}&artist=${encodeURIComponent(artist)}`);
-  sel.innerHTML = `<option value="">💿 すべてのアルバム (${data.albums.length})</option>` +
-    data.albums.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount}曲)</option>`).join('');
-  if (prev && data.albums.some(a => a.name === prev)) sel.value = prev;
-}
-
-async function onNasneChange() {
+async function selectNasne(ip) {
+  selectedNasne = ip;
+  document.querySelectorAll('#nasneChips .fchip').forEach(b => {
+    b.classList.toggle('on', b.dataset.nasne === ip);
+  });
   document.getElementById('artistSelect').value = '';
   document.getElementById('albumSelect').value = '';
   await loadArtists();
   await loadAlbums();
   await loadTracks(0);
+}
+
+async function selectFormat(fmt) {
+  selectedFormat = fmt;
+  document.querySelectorAll('#formatChips .fchip').forEach(b => {
+    b.classList.toggle('on', b.dataset.fmt === fmt);
+  });
+  await loadTracks(0);
+}
+
+async function loadArtists() {
+  const sel = document.getElementById('artistSelect');
+  const prev = sel.value;
+  const data = await api(`/api/artists?nasne=${encodeURIComponent(selectedNasne)}`);
+  const list = Array.isArray(data.artists) ? data.artists : [];
+  sel.innerHTML = `<option value="">👤 アーティスト (${list.length})</option>` +
+    list.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount})</option>`).join('');
+  if (prev && list.some(a => a.name === prev)) sel.value = prev;
+}
+
+async function loadAlbums() {
+  const artist = document.getElementById('artistSelect').value;
+  const sel = document.getElementById('albumSelect');
+  const prev = sel.value;
+  const data = await api(`/api/albums?nasne=${encodeURIComponent(selectedNasne)}&artist=${encodeURIComponent(artist)}`);
+  const list = Array.isArray(data.albums) ? data.albums : [];
+  sel.innerHTML = `<option value="">💿 アルバム (${list.length})</option>` +
+    list.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount})</option>`).join('');
+  if (prev && list.some(a => a.name === prev)) sel.value = prev;
 }
 
 async function onArtistChange() {
@@ -294,11 +429,66 @@ async function onAlbumChange() {
 }
 
 async function clearFilters() {
+  selectedNasne = 'all';
+  selectedFormat = '';
+  document.querySelectorAll('#nasneChips .fchip').forEach(b => b.classList.toggle('on', b.dataset.nasne === 'all'));
+  document.querySelectorAll('#formatChips .fchip').forEach(b => b.classList.toggle('on', b.dataset.fmt === ''));
   document.getElementById('artistSelect').value = '';
   document.getElementById('albumSelect').value = '';
   document.getElementById('searchInput').value = '';
+  await loadArtists();
   await loadAlbums();
   await loadTracks(0);
+}
+
+async function loadTracks(offset = 0) {
+  currentOffset = offset;
+  const artist = document.getElementById('artistSelect').value;
+  const album = document.getElementById('albumSelect').value;
+  const q = document.getElementById('searchInput').value;
+  const url = `/api/tracks?nasne=${encodeURIComponent(selectedNasne)}&artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}&format=${encodeURIComponent(selectedFormat)}&q=${encodeURIComponent(q)}&offset=${offset}&limit=${pageSize}`;
+  const data = await api(url);
+  lastTotal = data.total || 0;
+  currentTracks = Array.isArray(data.tracks) ? data.tracks : [];
+  document.getElementById('resultCount').textContent = `${lastTotal.toLocaleString()} 曲`;
+  const curId = currentStatus?.currentTrack?.id;
+  const listEl = document.getElementById('trackList');
+  listEl.innerHTML = currentTracks.map((t, idx) => {
+    const isCur = t.id === curId;
+    const fmtClass = isLosslessFormat(t.format) ? 'fmt lossless' : 'fmt';
+    return `
+      <div class="item ${isCur ? 'cur' : ''}" onclick="playFromList(${idx})">
+        <div class="item-meta">
+          <div class="item-title">${isCur ? '🔊 ' : ''}${esc(t.title)}</div>
+          <div class="item-sub">
+            <span style="overflow:hidden;text-overflow:ellipsis;">${esc(t.artist)}${t.album ? ' — ' + esc(t.album) : ''}</span>
+            <span class="${fmtClass}">${esc(t.format)}</span>
+            <span class="p-time">${esc(t.duration)}</span>
+          </div>
+        </div>
+        <div class="item-acts">
+          <button title="再生" onclick="event.stopPropagation(); playFromList(${idx})">▶</button>
+          <button title="キューに追加" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">＋</button>
+        </div>
+      </div>
+    `;
+  }).join('') || '<div class="empty-msg">曲が見つかりません</div>';
+
+  const page = Math.floor(offset / pageSize) + 1;
+  const totalPages = Math.max(1, Math.ceil(lastTotal / pageSize));
+  document.getElementById('pageInfo').textContent = `${page} / ${totalPages}`;
+  document.getElementById('prevPageBtn').disabled = offset <= 0;
+  document.getElementById('nextPageBtn').disabled = offset + pageSize >= lastTotal;
+}
+
+function debouncedSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadTracks(0), 200);
+}
+
+function changePage(dir) {
+  const next = currentOffset + dir * pageSize;
+  if (next >= 0 && next < lastTotal) loadTracks(next);
 }
 
 async function requestPlayTracks(firstTrack, queueIds) {
@@ -335,52 +525,7 @@ async function playAllVisible() {
   const first = currentTracks[0];
   const restIds = currentTracks.slice(1).map(x => x.id);
   await requestPlayTracks(first, restIds);
-}
-
-async function loadTracks(offset = 0) {
-  currentOffset = offset;
-  const nasne = document.getElementById('nasneSelect').value;
-  const artist = document.getElementById('artistSelect').value;
-  const album = document.getElementById('albumSelect').value;
-  const q = document.getElementById('searchInput').value;
-  const data = await api(`/api/tracks?nasne=${encodeURIComponent(nasne)}&artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}&q=${encodeURIComponent(q)}&offset=${offset}&limit=${pageSize}`);
-  lastTotal = data.total;
-  currentTracks = data.tracks;
-  document.getElementById('resultCount').textContent = `${data.total.toLocaleString()} 件ヒット`;
-  const curId = currentStatus?.currentTrack?.id;
-  const listEl = document.getElementById('trackList');
-  listEl.innerHTML = data.tracks.map((t, idx) => {
-    const isCur = t.id === curId;
-    const fmtClass = isLosslessFormat(t.format) ? 'fmt lossless' : 'fmt';
-    return `
-      <div class="track-row ${isCur ? 'playing' : ''}" onclick="playFromList(${idx})">
-        <span class="tr-idx">${isCur ? '♪' : offset + idx + 1}</span>
-        <div class="tr-main">
-          <div class="tr-name">${esc(t.title)}</div>
-          <div class="tr-sub">${esc(t.artist)} ${t.album ? '— ' + esc(t.album) : ''}</div>
-        </div>
-        <span class="${fmtClass}">${esc(t.format)}</span>
-        <span class="dur">${esc(t.duration)}</span>
-        <button class="btn-sm" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">+キュー</button>
-      </div>
-    `;
-  }).join('') || '<div style="padding:24px;text-align:center;color:var(--muted);">曲が見つかりません</div>';
-
-  const page = Math.floor(offset / pageSize) + 1;
-  const totalPages = Math.max(1, Math.ceil(lastTotal / pageSize));
-  document.getElementById('pageInfo').textContent = `${page} / ${totalPages}`;
-  document.getElementById('prevPageBtn').disabled = offset <= 0;
-  document.getElementById('nextPageBtn').disabled = offset + pageSize >= lastTotal;
-}
-
-function debouncedSearch() {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => loadTracks(0), 200);
-}
-
-function changePage(dir) {
-  const next = currentOffset + dir * pageSize;
-  if (next >= 0 && next < lastTotal) loadTracks(next);
+  showToast('▶ 表示中を連続再生');
 }
 
 async function playFromList(idx) {
@@ -390,16 +535,108 @@ async function playFromList(idx) {
   await requestPlayTracks(t, nextIds);
 }
 
+async function reindex() {
+  await api('/api/reindex', 'POST');
+  showToast('🔄 nasne ライブラリを再読込しています');
+  pollStatus();
+}
+
+/* ---- Queue & History ---- */
+function switchQueueView(view) {
+  activeQueueView = view;
+  document.getElementById('qSegNext')?.classList.toggle('on', view === 'next');
+  document.getElementById('qSegHist')?.classList.toggle('on', view === 'hist');
+  document.getElementById('queueNextPanel').style.display = view === 'next' ? '' : 'none';
+  document.getElementById('queueHistPanel').style.display = view === 'hist' ? '' : 'none';
+}
+
+function renderQueue(queue, totalCount) {
+  document.getElementById('queueTabCount').textContent = String(totalCount);
+  document.getElementById('qNextCount').textContent = String(totalCount);
+  const el = document.getElementById('queueList');
+  if (!el) return;
+  if (!queue.length) {
+    el.innerHTML = '<div class="empty-msg">キューは空です</div>';
+    return;
+  }
+  el.innerHTML = queue.map((t, i) => `
+    <div class="item">
+      <div class="item-meta">
+        <div class="item-title">${i + 1}. ${esc(t.title)}</div>
+        <div class="item-sub">${srcBadge(t)}<span>${esc(t.artist || '')}</span></div>
+      </div>
+      <div class="item-acts">
+        ${i > 0 ? `<button title="先頭へ移動" onclick="moveQueueItem(${i}, 0)">⤒</button>` : ''}
+        <button class="danger" title="削除" onclick="removeQueueItem(${i})">✕</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function renderHistory(history) {
+  const el = document.getElementById('histList');
+  if (!el) return;
+  if (!history.length) {
+    el.innerHTML = '<div class="empty-msg">再生履歴はまだありません</div>';
+    return;
+  }
+  el.innerHTML = history.map((t, i) => {
+    const isYt = t.format === 'YOUTUBE' && typeof t.url === 'string' && t.url.startsWith('yt:');
+    return `
+      <div class="item" onclick="replayHistory(${i})">
+        <div class="item-meta">
+          <div class="item-title">${esc(t.title)}</div>
+          <div class="item-sub">${srcBadge(t)}<span>${esc(t.artist || '')}</span></div>
+        </div>
+        <div class="item-acts">
+          <button title="もう一度再生" onclick="event.stopPropagation(); replayHistory(${i})">▶</button>
+          ${!isYt ? `<button title="キューに追加" onclick="event.stopPropagation(); addQueue('${esc(t.id)}')">＋</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 async function addQueue(trackId) {
   await api('/api/queue/add', 'POST', { trackId });
+  showToast('＋ キューに追加');
+  pollStatus();
+}
+
+async function removeQueueItem(index) {
+  await api('/api/queue/remove', 'POST', { index });
+  pollStatus();
+}
+
+async function moveQueueItem(from, to) {
+  await api('/api/queue/move', 'POST', { from, to });
   pollStatus();
 }
 
 async function clearQueue() {
   await api('/api/queue/clear', 'POST');
+  showToast('キューをクリアしました');
   pollStatus();
 }
 
+async function clearHistory() {
+  await api('/api/history/clear', 'POST');
+  showToast('履歴をクリアしました');
+  pollStatus();
+}
+
+async function replayHistory(idx) {
+  const history = (currentStatus && currentStatus.history) || [];
+  const t = history[idx];
+  if (!t) return;
+  if (t.format === 'YOUTUBE' && typeof t.url === 'string' && t.url.startsWith('yt:')) {
+    await playYoutube(t.url.slice(3), -1, t.title || 'YouTube');
+  } else {
+    await requestPlayTracks(t, []);
+  }
+}
+
+/* ---- Player controls ---- */
 async function ctrl(action) {
   statusSeq += 1;
   if (action === 'pause') pauseSettleUntil = Date.now() + PAUSE_SETTLE_MS;
@@ -417,7 +654,8 @@ async function ctrl(action) {
       renderNowPlaying('stopped', null, 0);
     } else if (action === 'shuffle') {
       currentStatus.shuffle = !currentStatus.shuffle;
-      document.getElementById('shuffleBtn').classList.toggle('active', currentStatus.shuffle);
+      document.getElementById('shuffleStateLabel').textContent = currentStatus.shuffle ? 'ON' : 'OFF';
+      showToast(`🔀 シャッフル ${currentStatus.shuffle ? 'ON' : 'OFF'}`);
     }
   }
   try {
@@ -433,25 +671,25 @@ async function togglePlayPause() {
   else if (currentStatus.state === 'paused') await ctrl('resume');
   else if (lastPlayedYoutube) {
     await playYoutube(lastPlayedYoutube.url, lastPlayedYoutube.bmIdx, lastPlayedYoutube.title);
-  } else if (localStorage.getItem('netjuke_source_tab') !== 'youtube' && currentTracks.length > 0) {
+  } else if (activeTab !== 'youtube' && currentTracks.length > 0) {
     await playFromList(0);
   }
 }
 
 async function shufflePlay() {
-  const nasne = document.getElementById('nasneSelect').value;
   const bootMode = getAutoBootAction();
   statusSeq += 1;
   if (bootMode) {
     try {
-      await api('/api/automation/start', 'POST', { shuffle: true, nasne, skipPowerOn: bootMode === 'dlna_only' });
+      await api('/api/automation/start', 'POST', { shuffle: true, nasne: selectedNasne, skipPowerOn: bootMode === 'dlna_only' });
     } finally {
       pollStatus();
     }
     return;
   }
   try {
-    await api('/api/control', 'POST', { action: 'shuffle_play', nasne });
+    await api('/api/control', 'POST', { action: 'shuffle_play', nasne: selectedNasne });
+    showToast('🎲 おまかせ再生を開始');
   } finally {
     pollStatus();
   }
@@ -462,6 +700,7 @@ async function setNormMode(mode) {
   if (currentStatus) currentStatus.normMode = mode;
   try {
     await api('/api/control', 'POST', { action: 'norm_mode', mode });
+    showToast('音量揃え設定を更新（次の曲から反映）');
   } finally {
     pollStatus();
   }
@@ -475,6 +714,14 @@ function fmtVolLabel(v) {
   return `${pct}% (${db.toFixed(1)}dB)`;
 }
 
+let volTimer = null;
+function setVol(v) {
+  document.getElementById('volVal').textContent = fmtVolLabel(v);
+  clearTimeout(volTimer);
+  volTimer = setTimeout(() => api('/api/control', 'POST', { action: 'volume', volume: Number(v) }), 60);
+}
+
+/* ---- Hardware Volume (IR via Nature Remo) ---- */
 const HW_VOL_MIN_INTERVAL_MS = 180;
 const hwVolQueue = [];
 let hwVolSending = false;
@@ -514,10 +761,7 @@ async function drainHwVolumeQueue() {
       hwVolLastSentAt = Date.now();
       const res = await api('/api/remo/test', 'POST', { key });
       if (!res || !res.ok) {
-        showNoticeBanner(
-          `本体音量送信に失敗しました (${key}): ${(res && res.error) || '不明なエラー'}`,
-          'error',
-        );
+        showNoticeBanner(`本体音量送信に失敗 (${key}): ${(res && res.error) || '不明なエラー'}`, 'error');
       }
     }
   } catch (e) {
@@ -528,43 +772,32 @@ async function drainHwVolumeQueue() {
   }
 }
 
-let volTimer = null;
-function setVol(v) {
-  document.getElementById('volVal').textContent = fmtVolLabel(v);
-  clearTimeout(volTimer);
-  volTimer = setTimeout(() => api('/api/control', 'POST', { action: 'volume', volume: Number(v) }), 60);
+/* ---- YouTube ---- */
+function looksLikeYoutubeUrl(text) {
+  return /https?:\/\/([^\s/]*\.)?(youtube\.com|youtu\.be)\b/i.test(String(text || ''));
 }
 
-async function reindex() {
-  await api('/api/reindex', 'POST');
-  pollStatus();
+function onYoutubeInputChange() {
+  const val = (document.getElementById('ytUrlInput')?.value || '').trim();
+  const isUrl = looksLikeYoutubeUrl(val);
+  document.getElementById('ytUrlActions').style.display = isUrl ? 'flex' : 'none';
+  const btn = document.getElementById('ytSearchBtn');
+  if (btn) btn.textContent = isUrl ? '▶' : '🔍';
 }
 
-let ytUserMessageSet = false;
-let ytBusy = false;
-let ytLoadingIdx = -1;
-let ytSettlingIdx = -1;
-let ytAutoBootPending = false;
-let ytAutoBootTitle = '';
-let lastPlayedYoutube = null;
-let ytLoadingAction = '';
-let ytLoadingPlayTitle = '';
-let youtubeBookmarks = [];
-let youtubeSearchResults = [];
-
-function switchSourceTab(tab) {
-  const isYt = tab === 'youtube';
-  document.getElementById('tabBtnNasne')?.classList.toggle('active', !isYt);
-  document.getElementById('tabBtnYoutube')?.classList.toggle('active', isYt);
-  document.getElementById('tabPanelNasne')?.classList.toggle('active', !isYt);
-  document.getElementById('tabPanelYoutube')?.classList.toggle('active', isYt);
-  localStorage.setItem('netjuke_source_tab', isYt ? 'youtube' : 'nasne');
-  if (isYt) loadYoutubeBookmarks();
+function onYoutubeInputSubmit() {
+  const val = (document.getElementById('ytUrlInput')?.value || '').trim();
+  if (!val) return;
+  if (looksLikeYoutubeUrl(val)) playYoutube();
+  else searchYoutube();
 }
 
-function initSourceTab() {
-  const saved = localStorage.getItem('netjuke_source_tab');
-  switchSourceTab(saved === 'youtube' ? 'youtube' : 'nasne');
+function switchYtView(view) {
+  activeYtView = view;
+  document.getElementById('ytSubBmBtn')?.classList.toggle('on', view === 'bm');
+  document.getElementById('ytSubResBtn')?.classList.toggle('on', view === 'res');
+  document.getElementById('ytBookmarkList').style.display = view === 'bm' ? '' : 'none';
+  document.getElementById('ytSearchList').style.display = view === 'res' ? '' : 'none';
 }
 
 function setYtStatus(text, kind = '') {
@@ -586,45 +819,25 @@ function setYtBusy(busy) {
     ytLoadingPlayTitle = '';
   }
   renderYoutubeBookmarks(youtubeBookmarks);
-  if (youtubeSearchResults.length > 0) {
-    renderYoutubeSearchResults(youtubeSearchResults);
-  }
-}
-
-function setNowPlayingLoadingMessage(npSub, msg) {
-  if (!npSub || npSub.dataset.loadingMsg === msg) return;
-  npSub.dataset.loadingMsg = msg;
-  npSub.innerHTML = `<span class="spinner"></span>${esc(msg)}`;
-}
-
-function showNowPlayingLoading(title) {
-  const pill = document.getElementById('npStatePill');
-  pill.classList.remove('playing', 'paused');
-  pill.classList.add('loading');
-  pill.textContent = 'LOADING…';
-  document.getElementById('npTitle').textContent = title;
-  setNowPlayingLoadingMessage(document.getElementById('npSub'), 'YouTube 音声を読み込み中...');
-  document.getElementById('npTime').textContent = '--:--';
-  const prog = document.getElementById('npProgress');
-  if (prog) prog.style.width = '0%';
+  renderYoutubeSearchResults(youtubeSearchResults);
 }
 
 function updateSaveCurrentYtButton(track) {
   const btn = document.getElementById('ytSaveCurrentBtn');
   if (!btn) return;
   const isYt = Boolean(track && track.format === 'YOUTUBE' && typeof track.url === 'string' && track.url.startsWith('yt:'));
-  btn.style.display = isYt ? 'inline-block' : 'none';
+  btn.style.display = isYt ? 'flex' : 'none';
 }
 
 function renderYoutubeBookmarks(list) {
   youtubeBookmarks = Array.isArray(list) ? list : [];
-  const countEl = document.getElementById('ytBmCount');
-  if (countEl) countEl.textContent = String(youtubeBookmarks.length);
-
+  const count = String(youtubeBookmarks.length);
+  document.getElementById('ytBmCount').textContent = count;
+  document.getElementById('ytSubBmCount').textContent = count;
   const listEl = document.getElementById('ytBookmarkList');
   if (!listEl) return;
   if (youtubeBookmarks.length === 0) {
-    listEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);">ブックマークはまだありません。上の URL 欄から「★ 保存」で登録できます。</div>';
+    listEl.innerHTML = '<div class="empty-msg">ブックマークはまだありません。URL を入力して「★ 保存」で登録できます。</div>';
     return;
   }
   listEl.innerHTML = youtubeBookmarks.map((bm, idx) => {
@@ -632,27 +845,53 @@ function renderYoutubeBookmarks(list) {
     const isSettling = ytSettlingIdx === idx;
     const isRowLoading = isApiLoading || isSettling;
     const isDimmed = ytBusy && ytLoadingIdx !== idx && !(ytLoadingAction === 'play' && ytLoadingIdx >= 0);
-    const rowCls = isRowLoading ? 'bm-row loading' : (isDimmed ? 'bm-row busy-dim' : 'bm-row');
-    const playLabel = (isApiLoading && ytLoadingAction === 'play') || isSettling
-      ? '<span class="spinner"></span>読込中...'
-      : '▶ 再生';
-    const queueLabel = isApiLoading && ytLoadingAction === 'queue'
-      ? '<span class="spinner"></span>追加中...'
-      : '+キュー';
+    const cls = isRowLoading ? 'item loading' : (isDimmed ? 'item busy-dim' : 'item');
+    const playLabel = (isApiLoading && ytLoadingAction === 'play') || isSettling ? '<span class="spinner"></span>' : '▶';
     return `
-      <div class="${rowCls}" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
-        <div class="bm-title">${esc(bm.title)}</div>
-        <div class="bm-footer">
-          <div class="bm-meta">
-            <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YOUTUBE'}</span>
-            <span class="bm-artist">${esc(bm.artist || 'YouTube')}</span>
-            ${bm.duration ? `<span class="dur">${esc(bm.duration)}</span>` : ''}
+      <div class="${cls}" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
+        <div class="item-meta">
+          <div class="item-title clamp2">${esc(bm.title)}</div>
+          <div class="item-sub">
+            <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YT'}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;">${esc(bm.artist || 'YouTube')}</span>
+            ${bm.duration ? `<span class="p-time">${esc(bm.duration)}</span>` : ''}
           </div>
-          <div class="bm-actions">
-            <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${playLabel}</button>
-            <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${queueLabel}</button>
-            <button class="btn-sm btn-danger-sm" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')" ${ytBusy ? 'disabled' : ''}>削除</button>
+        </div>
+        <div class="item-acts">
+          <button class="primary" title="再生" onclick="event.stopPropagation(); playYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${playLabel}</button>
+          <button title="キュー" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>＋</button>
+          <button class="danger" title="削除" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')" ${ytBusy ? 'disabled' : ''}>✕</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderYoutubeSearchResults(list) {
+  youtubeSearchResults = Array.isArray(list) ? list : [];
+  document.getElementById('ytSubResCount').textContent = String(youtubeSearchResults.length);
+  const listEl = document.getElementById('ytSearchList');
+  if (!listEl) return;
+  if (youtubeSearchResults.length === 0) {
+    listEl.innerHTML = '<div class="empty-msg">上の入力欄からキーワードを入力して検索してください</div>';
+    return;
+  }
+  listEl.innerHTML = youtubeSearchResults.map((t, idx) => {
+    const pageUrl = getSearchResultPageUrl(idx);
+    return `
+      <div class="item" onclick="playYoutubeSearchResult(${idx})" title="${esc(pageUrl)}">
+        <div class="item-meta">
+          <div class="item-title clamp2">${esc(t.title)}</div>
+          <div class="item-sub">
+            <span class="fmt">YT</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;">${esc(t.artist || 'YouTube')}</span>
+            ${t.duration ? `<span class="p-time">${esc(t.duration)}</span>` : ''}
           </div>
+        </div>
+        <div class="item-acts">
+          <button class="primary" title="再生" onclick="event.stopPropagation(); playYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>▶</button>
+          <button title="キュー" onclick="event.stopPropagation(); queueYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>＋</button>
+          <button title="保存" onclick="event.stopPropagation(); bookmarkYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>★</button>
         </div>
       </div>
     `;
@@ -662,10 +901,36 @@ function renderYoutubeBookmarks(list) {
 async function loadYoutubeBookmarks() {
   try {
     const data = await api('/api/youtube/bookmarks');
-    if (data && Array.isArray(data.bookmarks)) {
-      renderYoutubeBookmarks(data.bookmarks);
-    }
+    if (data && Array.isArray(data.bookmarks)) renderYoutubeBookmarks(data.bookmarks);
   } catch {}
+}
+
+async function searchYoutube() {
+  if (ytBusy) return;
+  const q = (document.getElementById('ytUrlInput')?.value || '').trim();
+  if (!q) {
+    ytUserMessageSet = true;
+    setYtStatus('検索キーワードを入力してください', 'error');
+    return;
+  }
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  switchYtView('res');
+  setYtStatus(`「${q}」を検索中...`, '');
+  try {
+    const res = await api(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=10`);
+    if (res && res.ok && Array.isArray(res.results)) {
+      renderYoutubeSearchResults(res.results);
+      setYtStatus(`「${q}」の検索結果: ${res.results.length} 件`, 'ok');
+    } else {
+      renderYoutubeSearchResults([]);
+      setYtStatus((res && res.error) || 'YouTube 検索に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+  }
 }
 
 async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
@@ -697,8 +962,7 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
       const title = res.currentTrack ? res.currentTrack.title : 'YouTube';
       lastPlayedYoutube = { url, title, bmIdx };
       const extra = res.count > 1 ? `（他 ${res.count - 1} 曲をキューへ追加）` : '';
-      const prefix = res.autoBoot ? '自動起動を開始: ' : '再生開始: ';
-      setYtStatus(`${prefix}${title}${extra}`, 'ok');
+      setYtStatus(`${res.autoBoot ? '自動起動を開始: ' : '再生開始: '}${title}${extra}`, 'ok');
       if (res.autoBoot) {
         ytAutoBootPending = true;
         ytAutoBootTitle = title;
@@ -709,7 +973,10 @@ async function playYoutube(overrideUrl = null, bmIdx = -1, displayTitle = '') {
         loadSettleUntil = Date.now() + LOAD_SETTLE_MS;
         if (bmIdx >= 0) ytSettlingIdx = bmIdx;
       }
-      if (overrideUrl === null && input) input.value = '';
+      if (overrideUrl === null && input) {
+        input.value = '';
+        onYoutubeInputChange();
+      }
     } else {
       setYtStatus(res.error || 'YouTube 再生に失敗しました', 'error');
     }
@@ -734,16 +1001,16 @@ async function queueYoutube(overrideUrl = null, bmIdx = -1) {
   ytLoadingIdx = bmIdx;
   ytLoadingAction = 'queue';
   setYtBusy(true);
-  setYtStatus('YouTube 情報を解析してキューに追加しています...', '');
+  setYtStatus('キューに追加しています...', '');
   try {
     const res = await api('/api/youtube/queue', 'POST', { url });
     if (res.ok) {
       const title = res.firstTrack ? res.firstTrack.title : 'YouTube';
-      const msg = res.added > 1
-        ? `キューに ${res.added} 曲追加しました（先頭: ${title}）`
-        : `キューに追加しました: ${title}`;
-      setYtStatus(msg, 'ok');
-      if (overrideUrl === null && input) input.value = '';
+      setYtStatus(res.added > 1 ? `キューに ${res.added} 曲追加（先頭: ${title}）` : `キューに追加: ${title}`, 'ok');
+      if (overrideUrl === null && input) {
+        input.value = '';
+        onYoutubeInputChange();
+      }
     } else {
       setYtStatus(res.error || 'キュー追加に失敗しました', 'error');
     }
@@ -773,11 +1040,15 @@ async function addYoutubeBookmark(overrideUrl = null, overrideTitle = null) {
     const res = await api('/api/youtube/bookmarks', 'POST', { url, title });
     if (res.ok) {
       renderYoutubeBookmarks(res.bookmarks);
-      setYtStatus(`ブックマークに保存しました: ${res.bookmark.title}`, 'ok');
-      if (overrideUrl === null && urlInput) urlInput.value = '';
+      setYtStatus(`保存しました: ${res.bookmark.title}`, 'ok');
+      showToast('★ ブックマークに保存');
+      if (overrideUrl === null && urlInput) {
+        urlInput.value = '';
+        onYoutubeInputChange();
+      }
       if (overrideTitle === null && titleInput) titleInput.value = '';
     } else {
-      setYtStatus(res.error || 'ブックマーク保存に失敗しました', 'error');
+      setYtStatus(res.error || '保存に失敗しました', 'error');
     }
   } catch (e) {
     setYtStatus(`通信エラー: ${e.message || e}`, 'error');
@@ -789,8 +1060,7 @@ async function addYoutubeBookmark(overrideUrl = null, overrideTitle = null) {
 async function bookmarkCurrentYoutube() {
   const t = currentStatus && currentStatus.currentTrack;
   if (!t || typeof t.url !== 'string' || !t.url.startsWith('yt:')) return;
-  const pageUrl = t.url.slice(3);
-  await addYoutubeBookmark(pageUrl, t.title || '');
+  await addYoutubeBookmark(t.url.slice(3), t.title || '');
 }
 
 async function deleteYoutubeBookmark(id) {
@@ -812,142 +1082,35 @@ async function deleteYoutubeBookmark(id) {
   }
 }
 
-function looksLikeYoutubeUrl(text) {
-  return /https?:\/\/([^\s/]*\.)?(youtube\.com|youtu\.be)\b/i.test(String(text || ''));
-}
-
-function onYoutubeInputSubmit() {
-  const input = document.getElementById('ytUrlInput');
-  const val = (input ? input.value : '').trim();
-  if (!val) return;
-  if (looksLikeYoutubeUrl(val)) {
-    playYoutube();
-  } else {
-    searchYoutube();
-  }
-}
-
-function renderYoutubeSearchResults(list) {
-  youtubeSearchResults = Array.isArray(list) ? list : [];
-  const sec = document.getElementById('ytSearchSection');
-  const header = document.getElementById('ytSearchHeader');
-  const listEl = document.getElementById('ytSearchList');
-  if (!sec || !listEl) return;
-  if (youtubeSearchResults.length === 0) {
-    sec.style.display = 'none';
-    listEl.innerHTML = '';
-    return;
-  }
-  sec.style.display = 'block';
-  if (header) header.textContent = `🔍 検索結果 (${youtubeSearchResults.length} 件)`;
-  listEl.innerHTML = youtubeSearchResults.map((t, idx) => {
-    const pageUrl = typeof t.url === 'string' && t.url.startsWith('yt:') ? t.url.slice(3) : (t.url || '');
-    return `
-      <div class="bm-row" onclick="playYoutubeSearchResult(${idx})" title="${esc(pageUrl)}">
-        <div class="bm-title">${esc(t.title)}</div>
-        <div class="bm-footer">
-          <div class="bm-meta">
-            <span class="fmt">YOUTUBE</span>
-            <span class="bm-artist">${esc(t.artist || 'YouTube')}</span>
-            ${t.duration ? `<span class="dur">${esc(t.duration)}</span>` : ''}
-          </div>
-          <div class="bm-actions">
-            <button class="btn-sm primary" onclick="event.stopPropagation(); playYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>▶ 再生</button>
-            <button class="btn-sm" onclick="event.stopPropagation(); queueYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>+キュー</button>
-            <button class="btn-sm" onclick="event.stopPropagation(); bookmarkYoutubeSearchResult(${idx})" ${ytBusy ? 'disabled' : ''}>★ 保存</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
-
-function clearYoutubeSearch() {
-  renderYoutubeSearchResults([]);
-}
-
-async function searchYoutube() {
-  if (ytBusy) return;
-  const input = document.getElementById('ytUrlInput');
-  const q = (input ? input.value : '').trim();
-  if (!q) {
-    ytUserMessageSet = true;
-    setYtStatus('検索キーワードを入力してください', 'error');
-    return;
-  }
-  if (looksLikeYoutubeUrl(q)) {
-    await playYoutube();
-    return;
-  }
-  ytUserMessageSet = true;
-  setYtBusy(true);
-  setYtStatus(`「${q}」を YouTube で検索しています...`, '');
-  try {
-    const res = await api(`/api/youtube/search?q=${encodeURIComponent(q)}&limit=10`);
-    if (res && res.ok && Array.isArray(res.results)) {
-      renderYoutubeSearchResults(res.results);
-      setYtStatus(`「${q}」の検索結果: ${res.results.length} 件`, 'ok');
-    } else {
-      renderYoutubeSearchResults([]);
-      setYtStatus((res && res.error) || 'YouTube 検索に失敗しました', 'error');
-    }
-  } catch (e) {
-    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
-  } finally {
-    setYtBusy(false);
-  }
-}
-
 function getSearchResultPageUrl(idx) {
   const t = youtubeSearchResults[idx];
   if (!t || typeof t.url !== 'string') return '';
   return t.url.startsWith('yt:') ? t.url.slice(3) : t.url;
 }
-
 function playYoutubeSearchResult(idx) {
   const t = youtubeSearchResults[idx];
   const url = getSearchResultPageUrl(idx);
   if (t && url) playYoutube(url, -1, t.title || 'YouTube');
 }
-
 function queueYoutubeSearchResult(idx) {
   const url = getSearchResultPageUrl(idx);
   if (url) queueYoutube(url, -1);
 }
-
 function bookmarkYoutubeSearchResult(idx) {
   const t = youtubeSearchResults[idx];
   const url = getSearchResultPageUrl(idx);
   if (t && url) addYoutubeBookmark(url, t.title || '');
 }
-
 function playYoutubeUrl(idx) {
   const bm = youtubeBookmarks[idx];
   if (bm) playYoutube(bm.url, idx, bm.title || 'YouTube');
 }
-
 function queueYoutubeUrl(idx) {
   const bm = youtubeBookmarks[idx];
   if (bm) queueYoutube(bm.url, idx);
 }
 
-const REMO_KEY_LABELS = [
-  { key: 'power', label: '電源 (power)', required: true },
-  { key: 'home_network', label: 'ホームネットワーク (home_network)', required: true },
-  { key: 'down', label: '下キー (down)', required: true },
-  { key: 'enter', label: '決定 (enter)', required: true },
-  { key: 'back', label: '戻る (back)', required: true },
-  { key: 'play', label: '再生 (play・任意)', required: false },
-  { key: 'up', label: '上キー (up・任意)', required: false },
-  { key: 'vol_up', label: '本体音量＋ (vol_up・任意)', required: false },
-  { key: 'vol_down', label: '本体音量− (vol_down・任意)', required: false },
-  { key: 'mute', label: '本体ミュート (mute・任意)', required: false },
-];
-
-let suggestedNetjukeIp = '';
-let lastOpenDlnaMenu = [{ key: 'home_network', delayMs: 2500 }];
-let lastRemoConfig = null;
-
+/* ---- Auto-boot / Banners / Power OFF ---- */
 function getAutoBootAction() {
   const sel = document.getElementById('autoBootMode');
   const connected = currentStatus && currentStatus.connectedClients && currentStatus.connectedClients.length > 0;
@@ -957,7 +1120,7 @@ function getAutoBootAction() {
 
 function saveAutoBootPref() {
   const sel = document.getElementById('autoBootMode');
-  localStorage.setItem('netjuke_auto_boot_mode', sel.value);
+  if (sel) localStorage.setItem('netjuke_auto_boot_mode', sel.value);
 }
 
 function initAutoBootPref() {
@@ -968,14 +1131,7 @@ function initAutoBootPref() {
   }
 }
 
-function applySuggestedIp() {
-  if (suggestedNetjukeIp) {
-    document.getElementById('netjukeIp').value = suggestedNetjukeIp;
-  }
-}
-
 let dismissedAutoKey = null;
-
 function dismissAutoBanner() {
   if (currentStatus && currentStatus.automation) {
     const a = currentStatus.automation;
@@ -1016,14 +1172,16 @@ function updateAutoBanner(auto) {
 
 async function startAutomation(skipPowerOn) {
   const res = await api('/api/automation/start', 'POST', { skipPowerOn });
-  if (!res.ok && res.error) {
-    updateAutoBanner({ state: 'failed', message: res.error });
-  }
+  if (!res.ok && res.error) updateAutoBanner({ state: 'failed', message: res.error });
+  pollStatus();
+}
+
+async function cancelAutomation() {
+  await api('/api/automation/cancel', 'POST');
   pollStatus();
 }
 
 let noticeBannerTimer = null;
-
 function dismissNoticeBanner() {
   clearTimeout(noticeBannerTimer);
   noticeBannerTimer = null;
@@ -1041,9 +1199,7 @@ function showNoticeBanner(message, kind = 'error', durationMs = 4000) {
   if (kind === 'success') banner.classList.add('success');
   text.textContent = message;
   banner.style.display = 'flex';
-  if (durationMs > 0) {
-    noticeBannerTimer = setTimeout(dismissNoticeBanner, durationMs);
-  }
+  if (durationMs > 0) noticeBannerTimer = setTimeout(dismissNoticeBanner, durationMs);
 }
 
 async function powerOffNetjuke() {
@@ -1068,22 +1224,36 @@ async function powerOffNetjuke() {
     }
     await api('/api/control', 'POST', { action: 'stop' });
     const res = await api('/api/remo/test', 'POST', { key: 'power' });
-    if (res && res.ok) {
-      showNoticeBanner('NAS-D55HD へ電源OFF信号を送信しました', 'success');
-    } else {
-      showNoticeBanner(`電源OFF送信に失敗しました: ${(res && res.error) || '不明なエラー'}`, 'error');
-    }
+    if (res && res.ok) showNoticeBanner('NAS-D55HD へ電源OFF信号を送信しました', 'success');
+    else showNoticeBanner(`電源OFF送信に失敗: ${(res && res.error) || '不明なエラー'}`, 'error');
   } catch (e) {
-    showNoticeBanner(`電源OFF送信に失敗しました: ${e.message}`, 'error');
+    showNoticeBanner(`電源OFF送信に失敗: ${e.message}`, 'error');
   } finally {
     if (btn) btn.disabled = false;
     pollStatus();
   }
 }
 
-async function cancelAutomation() {
-  await api('/api/automation/cancel', 'POST');
-  pollStatus();
+/* ---- Nature Remo Modal ---- */
+const REMO_KEY_LABELS = [
+  { key: 'power', label: '電源 (power)', required: true },
+  { key: 'home_network', label: 'ホームネットワーク (home_network)', required: true },
+  { key: 'down', label: '下キー (down)', required: true },
+  { key: 'enter', label: '決定 (enter)', required: true },
+  { key: 'back', label: '戻る (back)', required: true },
+  { key: 'play', label: '再生 (play・任意)', required: false },
+  { key: 'up', label: '上キー (up・任意)', required: false },
+  { key: 'vol_up', label: '本体音量＋ (vol_up・任意)', required: false },
+  { key: 'vol_down', label: '本体音量− (vol_down・任意)', required: false },
+  { key: 'mute', label: '本体ミュート (mute・任意)', required: false },
+];
+
+let suggestedNetjukeIp = '';
+let lastOpenDlnaMenu = [{ key: 'home_network', delayMs: 2500 }];
+let lastRemoConfig = null;
+
+function applySuggestedIp() {
+  if (suggestedNetjukeIp) document.getElementById('netjukeIp').value = suggestedNetjukeIp;
 }
 
 async function openRemoModal() {
@@ -1110,8 +1280,7 @@ function renderRemoKeyGrid(cfg, modeOverride) {
   const cloudIds = (cfg && cfg.cloud && cfg.cloud.signalIds) || {};
   const dirEl = document.getElementById('serverSearchDir');
   const searchDir = (dirEl && dirEl.value) || (cfg && cfg.netjuke && cfg.netjuke.serverSearchDirection) || 'up';
-  const grid = document.getElementById('remoKeyGrid');
-  grid.innerHTML = REMO_KEY_LABELS.map(item => {
+  document.getElementById('remoKeyGrid').innerHTML = REMO_KEY_LABELS.map(item => {
     const isRequired = item.key === 'up' ? searchDir !== 'down' : item.required;
     const label = item.key === 'up' ? (isRequired ? '上キー (up)' : '上キー (up・任意)') : item.label;
     const isOk = isCloud ? Boolean(cloudIds[item.key]) : learned.has(item.key);
@@ -1120,16 +1289,15 @@ function renderRemoKeyGrid(cfg, modeOverride) {
       <div class="key-row">
         <span class="key-name">${esc(label)}</span>
         <span class="key-badge ${isOk ? 'ok' : ''}">${statusLabel}</span>
-        ${isCloud ? '' : `<button class="btn-sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
-        <button class="btn-sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
+        ${isCloud ? '' : `<button class="btn sm" onclick="learnRemoKey('${item.key}')">信号を取込</button>`}
+        <button class="btn sm" onclick="testRemoKey('${item.key}')" ${isOk ? '' : 'disabled'}>テスト送信</button>
       </div>
     `;
   }).join('');
 }
 
 function onRemoModeChange() {
-  const mode = document.getElementById('remoMode').value;
-  renderRemoKeyGrid(lastRemoConfig, mode);
+  renderRemoKeyGrid(lastRemoConfig, document.getElementById('remoMode').value);
 }
 
 function renderRemoConfig(cfg) {
@@ -1141,7 +1309,9 @@ function renderRemoConfig(cfg) {
   document.getElementById('keyIntervalMs').value = (cfg.netjuke && cfg.netjuke.keyIntervalMs) || 700;
   const dirEl = document.getElementById('serverSearchDir');
   if (dirEl) dirEl.value = (cfg.netjuke && cfg.netjuke.serverSearchDirection) || 'up';
-  const openSeq = cfg.sequences && Array.isArray(cfg.sequences.openDlnaMenu) && cfg.sequences.openDlnaMenu.length > 0 ? cfg.sequences.openDlnaMenu : [{ key: 'home_network', delayMs: 2500 }];
+  const openSeq = cfg.sequences && Array.isArray(cfg.sequences.openDlnaMenu) && cfg.sequences.openDlnaMenu.length > 0
+    ? cfg.sequences.openDlnaMenu
+    : [{ key: 'home_network', delayMs: 2500 }];
   lastOpenDlnaMenu = openSeq;
   document.getElementById('homeWaitMs').value = openSeq[openSeq.length - 1].delayMs || 2500;
 
@@ -1155,7 +1325,6 @@ function renderRemoConfig(cfg) {
       sugBtn.style.display = 'none';
     }
   }
-
   renderRemoKeyGrid(cfg, cfg.mode);
 }
 
@@ -1196,7 +1365,7 @@ async function learnRemoKey(key, force = false) {
     const suffix = res.learned.warning ? `（${res.learned.warning}）` : '';
     msg.textContent = `「${key}」を学習しました（${res.learned.length}パルス）${suffix}`;
   } else if (res.duplicateOf) {
-    msg.innerHTML = `${esc(res.error)} <button class="btn-sm" style="margin-left:6px;" onclick="learnRemoKey('${esc(key)}', true)">このまま強制上書き</button>`;
+    msg.innerHTML = `${esc(res.error)} <button class="btn sm" style="margin-left:6px;" onclick="learnRemoKey('${esc(key)}', true)">このまま強制上書き</button>`;
   } else {
     msg.textContent = `取込失敗: ${res.error}`;
   }
@@ -1209,8 +1378,10 @@ async function testRemoKey(key) {
   msg.textContent = res.ok ? `「${key}」を送信しました。` : `送信失敗: ${res.error}`;
 }
 
+/* ---- Init ---- */
 initAutoBootPref();
-initSourceTab();
+initTab();
+renderYoutubeSearchResults([]);
 const shortcutEpEl = document.getElementById('ytShortcutEndpoint');
 if (shortcutEpEl) shortcutEpEl.textContent = `${location.origin}/api/youtube/play`;
 loadYoutubeBookmarks();
