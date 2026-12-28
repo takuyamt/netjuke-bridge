@@ -55,7 +55,7 @@
 }
 
 * { box-sizing: border-box; min-width: 0; }
-html, body { margin: 0; overflow-x: hidden; background: var(--bg); color: var(--text); }
+html, body { margin: 0; overflow-x: clip; background: var(--bg); color: var(--text); }
 body {
   font-family: "SST", "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
   font-size: 14px;
@@ -83,9 +83,13 @@ button, select, input { font: inherit; color: inherit; }
   padding: 12px 12px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--sub);
-  position: sticky;
+  position: fixed;
   top: 0;
-  z-index: 20;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 960px;
+  z-index: 35;
 }
 .hdr::before {
   content: "";
@@ -173,7 +177,7 @@ button, select, input { font: inherit; color: inherit; }
 /* ---- layout ---- */
 .main {
   flex: 1;
-  padding: 12px;
+  padding: 69px 12px calc(156px + env(safe-area-inset-bottom, 0px));
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;
@@ -568,14 +572,18 @@ button, select, input { font: inherit; color: inherit; }
   word-break: break-all;
 }
 
-/* ---- Bottom sticky mini-player (2-row layout) ---- */
+/* ---- Bottom fixed mini-player (2-row layout) ---- */
 .player {
-  position: sticky;
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 960px;
   bottom: 0;
   background: var(--panel);
   border-top: 1px solid var(--sub);
   box-shadow: var(--bar-shadow);
-  padding: 8px 12px 12px;
+  padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px));
   z-index: 30;
 }
 .p-prog-row {
