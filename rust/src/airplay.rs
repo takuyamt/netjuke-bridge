@@ -214,11 +214,11 @@ impl ActiveSession {
             h.abort();
         }
         let gen = self.live_gen.swap(0, Ordering::SeqCst);
-        if gen != 0 {
-            audio.stop_live_source(gen);
-        }
+        let stopped_active = gen != 0 && audio.stop_live_source(gen);
         if let Some(prev_vol) = self.saved_volume_pct.take() {
-            audio.set_volume(prev_vol);
+            if stopped_active {
+                audio.set_volume(prev_vol);
+            }
         }
     }
 }

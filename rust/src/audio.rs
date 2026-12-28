@@ -430,10 +430,11 @@ impl AudioEngine {
     }
 
     /// Stop an active live source if it is still the current generation.
-    pub fn stop_live_source(&self, gen: u64) {
+    /// Returns `true` if this call actually stopped the active source.
+    pub fn stop_live_source(&self, gen: u64) -> bool {
         let mut guard = lock_or_recover(&self.inner);
         if guard.generation != gen {
-            return;
+            return false;
         }
         guard.generation = guard.generation.wrapping_add(1);
         guard.pcm_buf.clear();
@@ -444,6 +445,7 @@ impl AudioEngine {
         guard.first_pcm_logged = false;
         guard.first_write_logged = false;
         println!("[Player] Live source stopped");
+        true
     }
 
     pub fn prefetch_youtube_url(&self, page_url: String) {
