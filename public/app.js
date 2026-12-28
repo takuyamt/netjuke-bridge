@@ -510,7 +510,10 @@ function debouncedSearch() {
 
 function changePage(dir) {
   const next = currentOffset + dir * pageSize;
-  if (next >= 0 && next < lastTotal) loadTracks(next);
+  if (next >= 0 && next < lastTotal) {
+    const mySeq = ++catalogSeq;
+    loadTracks(next, mySeq);
+  }
 }
 
 async function requestPlayTracks(firstTrack, queueIds) {
