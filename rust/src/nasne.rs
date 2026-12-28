@@ -146,7 +146,7 @@ pub async fn aggregate_artists(catalog: &CatalogMap, nasne_ip: Option<&str>) -> 
             album_count: albums.len(),
         })
         .collect();
-    artists.sort_by_cached_key(|a| a.name.to_lowercase());
+    artists.sort_by_cached_key(|a| (a.name == UNKNOWN_ARTIST, a.name.to_lowercase()));
     artists
 }
 
@@ -186,6 +186,7 @@ pub async fn query_tracks(
     nasne_ip: Option<&str>,
     artist_filter: Option<&str>,
     album_filter: Option<&str>,
+    format_filter: Option<&str>,
     query: Option<&str>,
     offset: usize,
     limit: usize,
@@ -193,6 +194,9 @@ pub async fn query_tracks(
     let guard = catalog.read().await;
     let artist_filter = artist_filter.filter(|s| !s.is_empty());
     let album_filter = album_filter.filter(|s| !s.is_empty());
+    let format_filter = format_filter
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
     let query_lower = query.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let terms: Vec<&str> = query_lower
         .as_deref()
@@ -210,6 +214,11 @@ pub async fn query_tracks(
         }
         if let Some(target_album) = album_filter {
             if t.album_display() != target_album {
+                continue;
+            }
+        }
+        if let Some(target_fmt) = format_filter.as_deref() {
+            if !t.format.eq_ignore_ascii_case(target_fmt) {
                 continue;
             }
         }

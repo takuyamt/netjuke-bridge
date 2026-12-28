@@ -99,6 +99,7 @@ pub struct PlayerSnapshot {
     pub norm_target_lufs: f64,
     pub queue: Vec<Track>,
     pub queue_count: usize,
+    pub history: Vec<Track>,
     pub connected_clients: Vec<ConnectedClientInfo>,
     pub last_stream_client_ip: String,
 }
@@ -197,6 +198,7 @@ impl AudioEngine {
             norm_target_lufs: guard.norm_target_lufs,
             queue: guard.queue.iter().take(50).cloned().collect(),
             queue_count: guard.queue.len(),
+            history: guard.history.iter().rev().take(50).cloned().collect(),
             connected_clients: guard
                 .live_clients
                 .values()
@@ -469,6 +471,30 @@ impl AudioEngine {
     pub fn clear_queue(&self) {
         let mut guard = lock_or_recover(&self.inner);
         guard.queue.clear();
+    }
+
+    pub fn remove_queue_at(&self, index: usize) -> usize {
+        let mut guard = lock_or_recover(&self.inner);
+        if index < guard.queue.len() {
+            guard.queue.remove(index);
+        }
+        guard.queue.len()
+    }
+
+    pub fn move_queue_item(&self, from: usize, to: usize) -> usize {
+        let mut guard = lock_or_recover(&self.inner);
+        let len = guard.queue.len();
+        if from < len && to < len && from != to {
+            if let Some(item) = guard.queue.remove(from) {
+                guard.queue.insert(to, item);
+            }
+        }
+        guard.queue.len()
+    }
+
+    pub fn clear_history(&self) {
+        let mut guard = lock_or_recover(&self.inner);
+        guard.history.clear();
     }
 
     pub fn set_norm_mode(&self, mode: NormMode, target_lufs: Option<f64>) {
