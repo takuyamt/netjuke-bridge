@@ -381,6 +381,8 @@ function toggleLibDetail() {
   document.getElementById('detailToggleBtn')?.classList.toggle('on', open);
 }
 
+let catalogSeq = 0;
+
 async function selectNasne(ip) {
   selectedNasne = ip;
   document.querySelectorAll('#nasneChips .fchip').forEach(b => {
@@ -388,9 +390,7 @@ async function selectNasne(ip) {
   });
   document.getElementById('artistSelect').value = '';
   document.getElementById('albumSelect').value = '';
-  await loadArtists();
-  await loadAlbums();
-  await loadTracks(0);
+  await refreshLibraryFiltersAndTracks();
 }
 
 async function selectFormat(fmt) {
@@ -398,38 +398,57 @@ async function selectFormat(fmt) {
   document.querySelectorAll('#formatChips .fchip').forEach(b => {
     b.classList.toggle('on', b.dataset.fmt === fmt);
   });
-  await loadTracks(0);
+  await refreshLibraryFiltersAndTracks();
 }
 
-async function loadArtists() {
+async function loadArtists(seq = null) {
   const sel = document.getElementById('artistSelect');
   const prev = sel.value;
-  const data = await api(`/api/artists?nasne=${encodeURIComponent(selectedNasne)}`);
+  const q = document.getElementById('searchInput').value;
+  const data = await api(
+    `/api/artists?nasne=${encodeURIComponent(selectedNasne)}&format=${encodeURIComponent(selectedFormat)}&q=${encodeURIComponent(q)}`,
+  );
+  if (seq !== null && seq !== catalogSeq) return false;
   const list = Array.isArray(data.artists) ? data.artists : [];
   sel.innerHTML = `<option value="">👤 アーティスト (${list.length})</option>` +
     list.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount})</option>`).join('');
   if (prev && list.some(a => a.name === prev)) sel.value = prev;
+  return true;
 }
 
-async function loadAlbums() {
+async function loadAlbums(seq = null) {
   const artist = document.getElementById('artistSelect').value;
   const sel = document.getElementById('albumSelect');
   const prev = sel.value;
-  const data = await api(`/api/albums?nasne=${encodeURIComponent(selectedNasne)}&artist=${encodeURIComponent(artist)}`);
+  const q = document.getElementById('searchInput').value;
+  const data = await api(
+    `/api/albums?nasne=${encodeURIComponent(selectedNasne)}&artist=${encodeURIComponent(artist)}&format=${encodeURIComponent(selectedFormat)}&q=${encodeURIComponent(q)}`,
+  );
+  if (seq !== null && seq !== catalogSeq) return false;
   const list = Array.isArray(data.albums) ? data.albums : [];
   sel.innerHTML = `<option value="">💿 アルバム (${list.length})</option>` +
     list.map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.trackCount})</option>`).join('');
   if (prev && list.some(a => a.name === prev)) sel.value = prev;
+  return true;
+}
+
+async function refreshLibraryFiltersAndTracks() {
+  const mySeq = ++catalogSeq;
+  if (!(await loadArtists(mySeq))) return;
+  if (!(await loadAlbums(mySeq))) return;
+  await loadTracks(0, mySeq);
 }
 
 async function onArtistChange() {
+  const mySeq = ++catalogSeq;
   document.getElementById('albumSelect').value = '';
-  await loadAlbums();
-  await loadTracks(0);
+  if (!(await loadAlbums(mySeq))) return;
+  await loadTracks(0, mySeq);
 }
 
 async function onAlbumChange() {
-  await loadTracks(0);
+  const mySeq = ++catalogSeq;
+  await loadTracks(0, mySeq);
 }
 
 async function clearFilters() {
@@ -440,18 +459,17 @@ async function clearFilters() {
   document.getElementById('artistSelect').value = '';
   document.getElementById('albumSelect').value = '';
   document.getElementById('searchInput').value = '';
-  await loadArtists();
-  await loadAlbums();
-  await loadTracks(0);
+  await refreshLibraryFiltersAndTracks();
 }
 
-async function loadTracks(offset = 0) {
+async function loadTracks(offset = 0, seq = null) {
   currentOffset = offset;
   const artist = document.getElementById('artistSelect').value;
   const album = document.getElementById('albumSelect').value;
   const q = document.getElementById('searchInput').value;
   const url = `/api/tracks?nasne=${encodeURIComponent(selectedNasne)}&artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}&format=${encodeURIComponent(selectedFormat)}&q=${encodeURIComponent(q)}&offset=${offset}&limit=${pageSize}`;
   const data = await api(url);
+  if (seq !== null && seq !== catalogSeq) return;
   lastTotal = data.total || 0;
   currentTracks = Array.isArray(data.tracks) ? data.tracks : [];
   document.getElementById('resultCount').textContent = `${lastTotal.toLocaleString()} 曲`;
@@ -487,12 +505,15 @@ async function loadTracks(offset = 0) {
 
 function debouncedSearch() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => loadTracks(0), 200);
+  searchTimer = setTimeout(() => refreshLibraryFiltersAndTracks(), 200);
 }
 
 function changePage(dir) {
   const next = currentOffset + dir * pageSize;
-  if (next >= 0 && next < lastTotal) loadTracks(next);
+  if (next >= 0 && next < lastTotal) {
+    const mySeq = ++catalogSeq;
+    loadTracks(next, mySeq);
+  }
 }
 
 async function requestPlayTracks(firstTrack, queueIds) {
