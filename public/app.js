@@ -907,6 +907,14 @@ function renderYoutubeBookmarks(list) {
   const listEl = document.getElementById('ytBookmarkList');
   if (!listEl) return;
   if (youtubeBookmarks.length === 0) {
+    if (ytEditMode) {
+      ytEditMode = false;
+      const editBtn = document.getElementById('ytEditToggleBtn');
+      if (editBtn) {
+        editBtn.textContent = '編集';
+        editBtn.classList.remove('on');
+      }
+    }
     listEl.innerHTML = '<div class="empty-msg">ブックマークはまだありません。URL を入力して「★ 保存」で登録できます。</div>';
     return;
   }
