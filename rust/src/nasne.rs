@@ -19,6 +19,8 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub album: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
     pub duration: String,
     pub format: String,
     pub url: String,
@@ -258,6 +260,29 @@ pub async fn query_tracks(
 ) -> (usize, Vec<Track>) {
     let guard = catalog.read().await;
     let filter = TrackFilter::new(artist_filter, album_filter, format_filter, query);
+    let sort_by_track_num = filter.album.is_some();
+
+    if sort_by_track_num {
+        let mut matched: Vec<&Track> = collect_track_refs(&guard, nasne_ip)
+            .into_iter()
+            .filter(|t| filter.matches(t))
+            .collect();
+        matched.sort_by_cached_key(|t| {
+            (
+                t.track_number.is_none(),
+                t.track_number.unwrap_or(u32::MAX),
+                t.title.to_lowercase(),
+            )
+        });
+        let total = matched.len();
+        let page = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect();
+        return (total, page);
+    }
 
     let mut total = 0usize;
     let mut page = Vec::with_capacity(limit.min(200));
@@ -424,6 +449,9 @@ fn parse_didl_items(didl: &str, nasne_ip: &str) -> Vec<Track> {
         let album = extract_xml_tag(inner, "upnp:album")
             .map(|s| xml_unescape(s.trim()))
             .unwrap_or_default();
+        let track_number = extract_xml_tag(inner, "upnp:originalTrackNumber")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0);
 
         items.push(Track {
             id: format!("{nasne_ip}:{raw_id}"),
@@ -431,6 +459,7 @@ fn parse_didl_items(didl: &str, nasne_ip: &str) -> Vec<Track> {
             title,
             artist,
             album,
+            track_number,
             duration,
             format: format.to_string(),
             url,
@@ -519,6 +548,7 @@ mod tests {
             title: title.to_string(),
             artist: artist.to_string(),
             album: album.to_string(),
+            track_number: None,
             duration: "03:00".to_string(),
             format: format.to_string(),
             url: format!("http://example/{id}"),
@@ -556,5 +586,39 @@ mod tests {
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].name, "Album Alpha");
         assert_eq!(albums[0].track_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_query_tracks_sorts_by_track_number_when_album_filtered() {
+        let catalog = create_catalog();
+        {
+            let mut guard = catalog.write().await;
+            let entry = guard.get_mut(NASNES[0].0).unwrap();
+            let mut t10 = sample_track("10", "Track Ten", "Artist A", "Album One", "FLAC");
+            t10.track_number = Some(10);
+            let mut t2 = sample_track("2", "Track Two", "Artist A", "Album One", "FLAC");
+            t2.track_number = Some(2);
+            let mut t1 = sample_track("1", "Track One", "Artist A", "Album One", "FLAC");
+            t1.track_number = Some(1);
+            let t_none = sample_track("x", "Bonus Track", "Artist A", "Album One", "FLAC");
+            entry.tracks = vec![t10, t_none, t2, t1];
+        }
+
+        let (total, tracks) = query_tracks(
+            &catalog,
+            None,
+            Some("Artist A"),
+            Some("Album One"),
+            None,
+            None,
+            0,
+            10,
+        )
+        .await;
+        assert_eq!(total, 4);
+        assert_eq!(
+            tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            vec!["Track One", "Track Two", "Track Ten", "Bonus Track"]
+        );
     }
 }

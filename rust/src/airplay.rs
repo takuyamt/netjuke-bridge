@@ -408,6 +408,7 @@ async fn handle_rtsp_client(
                     title: "AirPlay 受信中".to_string(),
                     artist: "AirPlay".to_string(),
                     album: String::new(),
+                    track_number: None,
                     duration: "LIVE".to_string(),
                     format: "AIRPLAY".to_string(),
                     url: "live:airplay".to_string(),
