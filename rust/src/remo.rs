@@ -238,6 +238,7 @@ pub struct LearnError {
 pub struct RemoClient {
     config_path: PathBuf,
     http: reqwest::Client,
+    local_http: reqwest::Client,
     config: Mutex<RemoConfig>,
     rate_limit: Mutex<RateLimitInfo>,
 }
@@ -245,9 +246,18 @@ pub struct RemoClient {
 impl RemoClient {
     pub fn new(config_path: PathBuf, http: reqwest::Client) -> Arc<Self> {
         let cfg = Self::load_from_disk(&config_path);
+        // Disable idle connection pooling and set a dedicated connect timeout for the
+        // Local API (ESP32 Wi-Fi device) so connect timeouts fail fast instead of hitting
+        // the request-wide timeout with `is_connect=false`.
+        let local_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap_or_else(|_| http.clone());
         Arc::new(Self {
             config_path,
             http,
+            local_http,
             config: Mutex::new(cfg),
             rate_limit: Mutex::new(RateLimitInfo::default()),
         })
@@ -626,7 +636,7 @@ impl RemoClient {
         let mut response = None;
         for attempt in 0..=MAX_RETRIES {
             match self
-                .http
+                .local_http
                 .post(&url)
                 .header("X-Requested-With", "local")
                 .header("Connection", "close")
