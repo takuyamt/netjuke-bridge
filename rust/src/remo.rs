@@ -618,16 +618,48 @@ impl RemoClient {
         let (host, port) = validate_local_host_port(&cfg.local.ip)?;
         let url = format!("http://{host}:{port}/messages");
 
-        let res = self
-            .http
-            .post(url)
-            .header("X-Requested-With", "local")
-            .json(sig)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        const MAX_RETRIES: usize = 2;
+        const RETRY_DELAY: Duration = Duration::from_millis(300);
+        const REQ_TIMEOUT: Duration = Duration::from_secs(5);
 
+        let mut last_err = String::new();
+        let mut response = None;
+        for attempt in 0..=MAX_RETRIES {
+            match self
+                .http
+                .post(&url)
+                .header("X-Requested-With", "local")
+                .header("Connection", "close")
+                .json(sig)
+                .timeout(REQ_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(res) => {
+                    response = Some(res);
+                    break;
+                }
+                Err(e) => {
+                    let is_connect = e.is_connect();
+                    let is_timeout = e.is_timeout();
+                    last_err = format!("{e} (is_connect={is_connect}, is_timeout={is_timeout})");
+                    // Only retry on connect failure so toggle keys like `power` are never sent twice.
+                    if is_connect && attempt < MAX_RETRIES {
+                        eprintln!(
+                            "[Remo] Local API connect failed ({key_name}, attempt {}/{}): {last_err}; retrying in {}ms",
+                            attempt + 1,
+                            MAX_RETRIES + 1,
+                            RETRY_DELAY.as_millis()
+                        );
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+
+        let res = response.ok_or(last_err)?;
         let status = res.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(format!(
