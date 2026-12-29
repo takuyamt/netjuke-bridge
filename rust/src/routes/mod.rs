@@ -70,6 +70,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(youtube::api_youtube_bookmarks_get).post(youtube::api_youtube_bookmarks_add),
         )
         .route(
+            "/api/youtube/bookmarks/move",
+            post(youtube::api_youtube_bookmarks_move),
+        )
+        .route(
             "/api/youtube/bookmarks/:id",
             delete(youtube::api_youtube_bookmarks_delete),
         )

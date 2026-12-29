@@ -841,12 +841,33 @@ function onYoutubeInputSubmit() {
   else searchYoutube();
 }
 
+let ytEditMode = false;
+
+function toggleYtEditMode() {
+  ytEditMode = !ytEditMode;
+  const btn = document.getElementById('ytEditToggleBtn');
+  if (btn) {
+    btn.textContent = ytEditMode ? '完了' : '編集';
+    btn.classList.toggle('on', ytEditMode);
+  }
+  renderYoutubeBookmarks(youtubeBookmarks);
+}
+
 function switchYtView(view) {
   activeYtView = view;
   document.getElementById('ytSubBmBtn')?.classList.toggle('on', view === 'bm');
   document.getElementById('ytSubResBtn')?.classList.toggle('on', view === 'res');
   document.getElementById('ytBookmarkList').style.display = view === 'bm' ? '' : 'none';
   document.getElementById('ytSearchList').style.display = view === 'res' ? '' : 'none';
+  const editBtn = document.getElementById('ytEditToggleBtn');
+  if (editBtn) editBtn.style.display = view === 'bm' ? '' : 'none';
+  if (view !== 'bm' && ytEditMode) {
+    ytEditMode = false;
+    if (editBtn) {
+      editBtn.textContent = '編集';
+      editBtn.classList.remove('on');
+    }
+  }
 }
 
 function setYtStatus(text, kind = '') {
@@ -895,6 +916,27 @@ function renderYoutubeBookmarks(list) {
     const isRowLoading = isApiLoading || isSettling;
     const isDimmed = ytBusy && ytLoadingIdx !== idx && !(ytLoadingAction === 'play' && ytLoadingIdx >= 0);
     const cls = isRowLoading ? 'item loading' : (isDimmed ? 'item busy-dim' : 'item');
+    if (ytEditMode) {
+      return `
+        <div class="${cls}" style="cursor:default;" title="${esc(bm.url)}">
+          <div class="item-acts">
+            <button class="danger" title="削除" onclick="deleteYoutubeBookmark(${idx})" ${ytBusy ? 'disabled' : ''}>✕</button>
+          </div>
+          <div class="item-meta">
+            <div class="item-title clamp2">${esc(bm.title)}</div>
+            <div class="item-sub">
+              <span class="fmt">${bm.itemCount > 1 ? 'PLAYLIST' : 'YT'}</span>
+              <span style="overflow:hidden;text-overflow:ellipsis;">${esc(bm.artist || 'YouTube')}</span>
+              ${bm.duration ? `<span class="p-time">${esc(bm.duration)}</span>` : ''}
+            </div>
+          </div>
+          <div class="item-acts">
+            <button title="上へ移動" onclick="moveYoutubeBookmark(${idx}, ${idx - 1})" ${ytBusy || idx === 0 ? 'disabled' : ''}>↑</button>
+            <button title="下へ移動" onclick="moveYoutubeBookmark(${idx}, ${idx + 1})" ${ytBusy || idx === youtubeBookmarks.length - 1 ? 'disabled' : ''}>↓</button>
+          </div>
+        </div>
+      `;
+    }
     const playLabel = (isApiLoading && ytLoadingAction === 'play') || isSettling ? '<span class="spinner"></span>' : '▶';
     return `
       <div class="${cls}" onclick="playYoutubeUrl(${idx})" title="${esc(bm.url)}">
@@ -909,7 +951,6 @@ function renderYoutubeBookmarks(list) {
         <div class="item-acts">
           <button class="primary" title="再生" onclick="event.stopPropagation(); playYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>${playLabel}</button>
           <button title="キュー" onclick="event.stopPropagation(); queueYoutubeUrl(${idx})" ${ytBusy ? 'disabled' : ''}>＋</button>
-          <button class="danger" title="削除" onclick="event.stopPropagation(); deleteYoutubeBookmark('${esc(bm.id)}')" ${ytBusy ? 'disabled' : ''}>✕</button>
         </div>
       </div>
     `;
@@ -1112,17 +1153,39 @@ async function bookmarkCurrentYoutube() {
   await addYoutubeBookmark(t.url.slice(3), t.title || '');
 }
 
-async function deleteYoutubeBookmark(id) {
+async function deleteYoutubeBookmark(idx) {
   if (ytBusy) return;
+  const bm = youtubeBookmarks[idx];
+  if (!bm) return;
+  if (!confirm(`「${bm.title}」をブックマークから削除しますか？`)) return;
   ytUserMessageSet = true;
   setYtBusy(true);
   try {
-    const res = await api(`/api/youtube/bookmarks/${encodeURIComponent(id)}`, 'DELETE');
+    const res = await api(`/api/youtube/bookmarks/${encodeURIComponent(bm.id)}`, 'DELETE');
     if (res.ok) {
       renderYoutubeBookmarks(res.bookmarks);
       setYtStatus('ブックマークを削除しました', '');
+      showToast('ブックマークを削除しました');
     } else {
       setYtStatus(res.error || '削除に失敗しました', 'error');
+    }
+  } catch (e) {
+    setYtStatus(`通信エラー: ${e.message || e}`, 'error');
+  } finally {
+    setYtBusy(false);
+  }
+}
+
+async function moveYoutubeBookmark(from, to) {
+  if (ytBusy || from === to || to < 0 || to >= youtubeBookmarks.length) return;
+  ytUserMessageSet = true;
+  setYtBusy(true);
+  try {
+    const res = await api('/api/youtube/bookmarks/move', 'POST', { from, to });
+    if (res.ok) {
+      renderYoutubeBookmarks(res.bookmarks);
+    } else {
+      setYtStatus(res.error || '並び替えに失敗しました', 'error');
     }
   } catch (e) {
     setYtStatus(`通信エラー: ${e.message || e}`, 'error');

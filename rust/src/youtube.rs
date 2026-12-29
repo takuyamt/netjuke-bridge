@@ -258,6 +258,23 @@ impl YoutubeBookmarkStore {
         Ok(next)
     }
 
+    pub fn move_item(&self, from: usize, to: usize) -> Result<Vec<YoutubeBookmark>, String> {
+        let mut guard = lock_or_recover(&self.items);
+        let len = guard.len();
+        if from >= len || to >= len {
+            return Err("並び替え位置が範囲外です".to_string());
+        }
+        if from == to {
+            return Ok(guard.clone());
+        }
+        let mut next = guard.clone();
+        let item = next.remove(from);
+        next.insert(to, item);
+        self.save_to_disk(&next)?;
+        *guard = next.clone();
+        Ok(next)
+    }
+
     fn save_to_disk(&self, list: &[YoutubeBookmark]) -> Result<(), String> {
         atomic_write_json(&self.path, list)
     }
