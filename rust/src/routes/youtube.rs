@@ -241,6 +241,28 @@ pub async fn api_youtube_bookmarks_delete(
     }
 }
 
+#[derive(Deserialize)]
+pub struct YoutubeBookmarkMoveBody {
+    from: Option<usize>,
+    to: Option<usize>,
+}
+
+pub async fn api_youtube_bookmarks_move(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<YoutubeBookmarkMoveBody>,
+) -> (StatusCode, Json<Value>) {
+    let (Some(from), Some(to)) = (body.from, body.to) else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing from/to");
+    };
+    match st.yt_bookmarks.move_item(from, to) {
+        Ok(bookmarks) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "bookmarks": bookmarks })),
+        ),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
 pub fn spawn_youtube_bookmark_warmup(st: Arc<AppState>) {
     if !st.cfg.ytdlp_available || st.cfg.disable_ssdp {
         return;
