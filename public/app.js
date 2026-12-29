@@ -482,10 +482,11 @@ async function loadTracks(offset = 0, seq = null) {
   listEl.innerHTML = currentTracks.map((t, idx) => {
     const isCur = t.id === curId;
     const fmtClass = isLosslessFormat(t.format) ? 'fmt lossless' : 'fmt';
+    const trackNo = album && t.trackNumber ? `<span class="p-time" style="margin-right:4px;">${t.trackNumber}.</span>` : '';
     return `
       <div class="item ${isCur ? 'cur' : ''}" onclick="playFromList(${idx})">
         <div class="item-meta">
-          <div class="item-title">${esc(t.title)}</div>
+          <div class="item-title">${trackNo}${esc(t.title)}</div>
           <div class="item-sub">
             <span style="overflow:hidden;text-overflow:ellipsis;">${esc(t.artist)}${t.album ? ' — ' + esc(t.album) : ''}</span>
             <span class="${fmtClass}">${esc(t.format)}</span>

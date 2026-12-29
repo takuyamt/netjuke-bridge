@@ -75,6 +75,7 @@ pub fn track_from_bookmark(bm: &YoutubeBookmark) -> Track {
             bm.artist.clone()
         },
         album: "YouTube".to_string(),
+        track_number: None,
         duration: bm.duration.clone(),
         format: "YOUTUBE".to_string(),
         url: format!("{YOUTUBE_URL_PREFIX}{}", bm.url),
@@ -510,6 +511,7 @@ fn parse_ytdlp_json_lines(stdout: &str, fallback_url: &str) -> Vec<Track> {
             title,
             artist,
             album,
+            track_number: None,
             duration,
             format: "YOUTUBE".to_string(),
             url: format!("{YOUTUBE_URL_PREFIX}{page_url}"),
