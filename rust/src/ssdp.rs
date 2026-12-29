@@ -14,6 +14,7 @@ const SSDP_PORT: u16 = 1900;
 #[derive(Debug, Clone)]
 pub enum DlnaEvent {
     Description { ip: String },
+    ContentDirectoryScpd { ip: String },
     Browse { ip: String, object_id: String, browse_flag: String },
     StreamConnected { ip: String },
     SsdpMSearch { ip: String },
