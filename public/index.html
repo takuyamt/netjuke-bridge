@@ -179,6 +179,14 @@
           </select>
         </div>
         <div class="set-row">
+          <div class="set-lbl">AirPlay 接続時<small>再生開始で自動起動（トグル電源注意）</small></div>
+          <select id="airplayAutoBootMode" onchange="saveAirplayAutoBootPref()">
+            <option value="off">自動起動しない</option>
+            <option value="dlna_only">DLNA接続のみ</option>
+            <option value="power_and_dlna">電源ON＋DLNA</option>
+          </select>
+        </div>
+        <div class="set-row">
           <div class="set-lbl">Nature Remo 2<small id="remoSummary">設定を開いて学習・確認</small></div>
           <button class="btn sm" onclick="openRemoModal()">設定 ›</button>
         </div>

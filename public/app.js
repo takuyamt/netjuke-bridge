@@ -347,6 +347,10 @@ async function pollStatus() {
     if (remoSum) {
       remoSum.textContent = s.remoReady ? '学習済み・利用可能' : (s.remoConfigured ? '一部未学習' : '未設定');
     }
+    const apBootSel = document.getElementById('airplayAutoBootMode');
+    if (apBootSel && s.airplayAutoBoot && document.activeElement !== apBootSel) {
+      apBootSel.value = s.airplayAutoBoot;
+    }
 
     renderQueue(s.queue || [], s.queueCount || 0);
     renderHistory(s.history || []);
@@ -1170,6 +1174,20 @@ function getAutoBootAction() {
 function saveAutoBootPref() {
   const sel = document.getElementById('autoBootMode');
   if (sel) localStorage.setItem('netjuke_auto_boot_mode', sel.value);
+}
+
+async function saveAirplayAutoBootPref() {
+  const sel = document.getElementById('airplayAutoBootMode');
+  if (!sel) return;
+  const mode = sel.value;
+  statusSeq += 1;
+  const res = await api('/api/remo/config', 'POST', { netjuke: { airplayAutoBoot: mode } });
+  if (res && res.ok) {
+    showToast('AirPlay 接続時の自動起動設定を保存しました');
+  } else {
+    showNoticeBanner(`設定保存に失敗: ${(res && res.error) || '不明なエラー'}`, 'error');
+  }
+  pollStatus();
 }
 
 function initAutoBootPref() {

@@ -3,8 +3,8 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
@@ -20,8 +20,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioEngine;
-use crate::config::{AppConfig, FRIENDLY_NAME};
+use crate::automation::{AutomationRunner, AutomationStartOptions};
+use crate::config::{lock_or_recover, AppConfig, FRIENDLY_NAME};
 use crate::nasne::Track;
+use crate::remo::RemoClient;
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
@@ -65,7 +67,14 @@ fn parse_rsa_pem_flexible(pem: &str) -> Result<RsaPrivateKey, String> {
         .map_err(|e| format!("invalid RSA private key: {e}"))
 }
 
-pub fn spawn_airplay(cfg: Arc<AppConfig>, audio: Arc<AudioEngine>) {
+const AIRPLAY_AUTO_BOOT_COOLDOWN: Duration = Duration::from_secs(15);
+
+pub fn spawn_airplay(
+    cfg: Arc<AppConfig>,
+    audio: Arc<AudioEngine>,
+    remo: Arc<RemoClient>,
+    automation: Arc<AutomationRunner>,
+) {
     if cfg.disable_airplay {
         println!("[AirPlay] Disabled via DISABLE_AIRPLAY");
         return;
@@ -123,16 +132,30 @@ pub fn spawn_airplay(cfg: Arc<AppConfig>, audio: Arc<AudioEngine>) {
             cfg.airplay_sync_volume
         );
 
+        let last_auto_boot: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     println!("[AirPlay] RTSP client connected: {peer}");
                     let cfg_c = Arc::clone(&cfg);
                     let audio_c = Arc::clone(&audio);
+                    let remo_c = Arc::clone(&remo);
+                    let auto_c = Arc::clone(&automation);
+                    let last_boot_c = Arc::clone(&last_auto_boot);
                     let key_c = rsa_key.clone();
                     tokio::spawn(async move {
-                        if let Err(err) =
-                            handle_rtsp_client(stream, peer, cfg_c, audio_c, key_c).await
+                        if let Err(err) = handle_rtsp_client(
+                            stream,
+                            peer,
+                            cfg_c,
+                            audio_c,
+                            remo_c,
+                            auto_c,
+                            last_boot_c,
+                            key_c,
+                        )
+                        .await
                         {
                             eprintln!("[AirPlay] RTSP session ({peer}) ended: {err}");
                         }
@@ -228,6 +251,9 @@ async fn handle_rtsp_client(
     peer: SocketAddr,
     cfg: Arc<AppConfig>,
     audio: Arc<AudioEngine>,
+    remo: Arc<RemoClient>,
+    automation: Arc<AutomationRunner>,
+    last_auto_boot: Arc<Mutex<Option<Instant>>>,
     rsa_key: Option<Arc<RsaPrivateKey>>,
 ) -> Result<(), String> {
     let local_ip = stream
@@ -385,6 +411,7 @@ async fn handle_rtsp_client(
                 };
                 let gen = audio.start_live_source(track);
                 session.live_gen.store(gen, Ordering::SeqCst);
+                maybe_trigger_airplay_auto_boot(&audio, &remo, &automation, &last_auto_boot);
                 extra_headers.push(("Audio-Latency".to_string(), "11025".to_string()));
             }
             "FLUSH" => {
@@ -448,6 +475,49 @@ async fn handle_rtsp_client(
     session.stop_tasks_and_audio(&audio);
     println!("[AirPlay] RTSP client disconnected: {peer}");
     result
+}
+
+fn maybe_trigger_airplay_auto_boot(
+    audio: &AudioEngine,
+    remo: &RemoClient,
+    automation: &Arc<AutomationRunner>,
+    last_auto_boot: &Mutex<Option<Instant>>,
+) {
+    let mode = remo.get_airplay_auto_boot();
+    if mode == "off" || audio.is_connected() {
+        return;
+    }
+    if automation.get_status().state == "running" {
+        return;
+    }
+    {
+        let mut last = lock_or_recover(last_auto_boot);
+        if let Some(prev) = *last {
+            if prev.elapsed() < AIRPLAY_AUTO_BOOT_COOLDOWN {
+                println!(
+                    "[AirPlay] Auto-boot skipped (cooldown {}s remaining)",
+                    AIRPLAY_AUTO_BOOT_COOLDOWN
+                        .saturating_sub(prev.elapsed())
+                        .as_secs()
+                );
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    let skip_power_on = mode == "dlna_only";
+    println!("[AirPlay] Auto-boot triggered (mode={mode}, skip_power_on={skip_power_on})");
+    let res = automation.start(AutomationStartOptions {
+        skip_power_on,
+        ..Default::default()
+    });
+    if res.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let err = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        eprintln!("[AirPlay] Auto-boot failed to start: {err}");
+    }
 }
 
 async fn run_timing_loop(sock: UdpSocket) {

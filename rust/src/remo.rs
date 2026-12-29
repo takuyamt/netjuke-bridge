@@ -97,6 +97,8 @@ pub struct NetjukeConfig {
     pub stream_timeout_ms: u64,
     #[serde(default = "default_search_direction")]
     pub server_search_direction: String,
+    #[serde(default = "default_airplay_auto_boot")]
+    pub airplay_auto_boot: String,
 }
 
 fn default_boot_wait() -> u64 { 15000 }
@@ -106,6 +108,20 @@ fn default_max_search() -> usize { 10 }
 fn default_browse_timeout() -> u64 { 5000 }
 fn default_stream_timeout() -> u64 { 10000 }
 fn default_search_direction() -> String { "up".to_string() }
+fn default_airplay_auto_boot() -> String {
+    match std::env::var("AIRPLAY_AUTO_BOOT")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "dlna_only" | "power_and_dlna" => std::env::var("AIRPLAY_AUTO_BOOT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+        _ => "off".to_string(),
+    }
+}
 
 impl Default for NetjukeConfig {
     fn default() -> Self {
@@ -118,6 +134,7 @@ impl Default for NetjukeConfig {
             browse_timeout_ms: default_browse_timeout(),
             stream_timeout_ms: default_stream_timeout(),
             server_search_direction: default_search_direction(),
+            airplay_auto_boot: default_airplay_auto_boot(),
         }
     }
 }
@@ -282,6 +299,14 @@ impl RemoClient {
 
     pub fn get_config_snapshot(&self) -> RemoConfig {
         lock_or_recover(&self.config).clone()
+    }
+
+    pub fn get_airplay_auto_boot(&self) -> String {
+        let guard = lock_or_recover(&self.config);
+        match guard.netjuke.airplay_auto_boot.as_str() {
+            "dlna_only" | "power_and_dlna" => guard.netjuke.airplay_auto_boot.clone(),
+            _ => "off".to_string(),
+        }
     }
 
     pub fn get_cloud_token(&self, cfg: &RemoConfig) -> String {
@@ -467,6 +492,12 @@ impl RemoClient {
                 let d = dir.trim().to_ascii_lowercase();
                 if d == "up" || d == "down" {
                     cfg.netjuke.server_search_direction = d;
+                }
+            }
+            if let Some(mode) = nj.get("airplayAutoBoot").and_then(|v| v.as_str()) {
+                let m = mode.trim().to_ascii_lowercase();
+                if m == "off" || m == "dlna_only" || m == "power_and_dlna" {
+                    cfg.netjuke.airplay_auto_boot = m;
                 }
             }
         }

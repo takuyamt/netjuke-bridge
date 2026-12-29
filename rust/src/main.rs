@@ -82,7 +82,12 @@ async fn main() {
     );
 
     spawn_ssdp(Arc::clone(&cfg), dlna_tx);
-    spawn_airplay(Arc::clone(&cfg), Arc::clone(&state.audio));
+    spawn_airplay(
+        Arc::clone(&cfg),
+        Arc::clone(&state.audio),
+        Arc::clone(&state.remo),
+        Arc::clone(&state.automation),
+    );
     index_all_nasnes(&catalog, &http_client);
     spawn_youtube_bookmark_warmup(Arc::clone(&state));
 

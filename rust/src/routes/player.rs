@@ -37,6 +37,7 @@ pub async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
         "automation": st.automation.get_status(),
         "remoReady": st.remo.is_ready(false),
         "remoConfigured": st.remo.is_configured(),
+        "airplayAutoBoot": st.remo.get_airplay_auto_boot(),
         "remoVolKeys": {
             "volUp": st.remo.has_key("vol_up"),
             "volDown": st.remo.has_key("vol_down"),
