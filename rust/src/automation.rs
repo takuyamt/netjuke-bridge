@@ -492,20 +492,24 @@ impl AutomationRunner {
             return Ok(MenuOpenOutcome::Connected);
         }
 
-        // Wait until NAS-D55HD actually fetches /description.xml (server list load) or Browse
-        // so we don't send `up`/`enter` before the server list appears on screen.
-        let (mut found_server, mut seen_desc) = drain_dlna_signals(track_rx, target_ip);
-        if !found_server && !seen_desc {
+        // Wait until NAS-D55HD completes UPnP discovery up to /ContentDirectory.xml (or Browse)
+        // so Netjuke-Bridge is actually registered at the bottom of the server list before `up` is sent.
+        let sig = drain_dlna_signals(track_rx, target_ip);
+        let mut found_server = sig.seen_browse;
+        let mut seen_desc = sig.seen_desc;
+        let mut seen_cds = sig.seen_cds;
+
+        if !found_server && !seen_cds {
             self.set_step(
                 run_id,
                 "open_dlna_menu",
                 "サーバー一覧の読み込み完了を待機しています...".to_string(),
             );
             let mut list_rx = self.dlna_tx.subscribe();
-            let ev = Self::wait_event(&mut list_rx, 6000, cancel_rx, |ev| {
+            let ev = Self::wait_event(&mut list_rx, 8000, cancel_rx, |ev| {
                 is_direct_browse(target_ip, ev, "0")
                     || is_direct_browse(target_ip, ev, "Live")
-                    || matches!(ev, DlnaEvent::Description { ip } if ip_matches(target_ip, ip))
+                    || matches!(ev, DlnaEvent::ContentDirectoryScpd { ip } if ip_matches(target_ip, ip))
                     || matches!(ev, DlnaEvent::StreamConnected { ip } if ip_matches(target_ip, ip))
             })
             .await
@@ -516,8 +520,8 @@ impl AutomationRunner {
                 return Ok(MenuOpenOutcome::Connected);
             }
 
-            let (b2, d2) = drain_dlna_signals(track_rx, target_ip);
-            if b2
+            let sig2 = drain_dlna_signals(track_rx, target_ip);
+            if sig2.seen_browse
                 || matches!(
                     ev.as_ref(),
                     Some(e) if is_direct_browse(target_ip, e, "0") || is_direct_browse(target_ip, e, "Live")
@@ -525,17 +529,21 @@ impl AutomationRunner {
             {
                 found_server = true;
             }
-            if d2 || matches!(ev.as_ref(), Some(DlnaEvent::Description { .. })) {
+            if sig2.seen_cds || matches!(ev.as_ref(), Some(DlnaEvent::ContentDirectoryScpd { .. })) {
+                seen_cds = true;
+            }
+            if sig2.seen_desc {
                 seen_desc = true;
             }
         }
 
-        // Give NAS-D55HD a short moment to finish rendering the server list after /description.xml
-        if !found_server && seen_desc {
-            Self::sleep_cancellable(1500, cancel_rx)
+        // Give NAS-D55HD a short moment to finish rendering the server list after discovery
+        if !found_server && (seen_cds || seen_desc) {
+            let render_wait_ms = if seen_cds { 1200 } else { 1500 };
+            Self::sleep_cancellable(render_wait_ms, cancel_rx)
                 .await
                 .map_err(|_| ExecErr::Cancelled)?;
-            if drain_dlna_signals(track_rx, target_ip).0 {
+            if drain_dlna_signals(track_rx, target_ip).seen_browse {
                 found_server = true;
             }
         }
@@ -582,7 +590,7 @@ impl AutomationRunner {
             Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                 .await
                 .map_err(|_| ExecErr::Cancelled)?;
-            if drain_dlna_signals(track_rx, target_ip).0 {
+            if drain_dlna_signals(track_rx, target_ip).seen_browse {
                 found_server = true;
                 self.set_step(
                     run_id,
@@ -621,7 +629,7 @@ impl AutomationRunner {
             .await
             .map_err(|_| ExecErr::Cancelled)?;
 
-            if matched.is_some() || drain_dlna_signals(track_rx, target_ip).0 {
+            if matched.is_some() || drain_dlna_signals(track_rx, target_ip).seen_browse {
                 found_server = true;
                 self.set_step(
                     run_id,
@@ -637,7 +645,7 @@ impl AutomationRunner {
                     Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                         .await
                         .map_err(|_| ExecErr::Cancelled)?;
-                    if drain_dlna_signals(track_rx, target_ip).0 {
+                    if drain_dlna_signals(track_rx, target_ip).seen_browse {
                         found_server = true;
                         self.set_step(
                             run_id,
@@ -768,26 +776,38 @@ fn is_direct_browse(target_ip: &str, ev: &DlnaEvent, obj_id: &str) -> bool {
     }
 }
 
-fn drain_dlna_signals(rx: &mut broadcast::Receiver<DlnaEvent>, target_ip: &str) -> (bool, bool) {
-    let mut seen_browse = false;
-    let mut seen_desc = false;
+struct DlnaSignals {
+    seen_browse: bool,
+    seen_desc: bool,
+    seen_cds: bool,
+}
+
+fn drain_dlna_signals(rx: &mut broadcast::Receiver<DlnaEvent>, target_ip: &str) -> DlnaSignals {
+    let mut sig = DlnaSignals {
+        seen_browse: false,
+        seen_desc: false,
+        seen_cds: false,
+    };
     loop {
         match rx.try_recv() {
             Ok(ev) => {
                 if is_direct_browse(target_ip, &ev, "0")
                     || is_direct_browse(target_ip, &ev, "Live")
                 {
-                    seen_browse = true;
+                    sig.seen_browse = true;
+                } else if matches!(&ev, DlnaEvent::ContentDirectoryScpd { ip } if ip_matches(target_ip, ip))
+                {
+                    sig.seen_cds = true;
                 } else if matches!(&ev, DlnaEvent::Description { ip } if ip_matches(target_ip, ip))
                 {
-                    seen_desc = true;
+                    sig.seen_desc = true;
                 }
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
             Err(_) => break,
         }
     }
-    (seen_browse, seen_desc)
+    sig
 }
 
 enum StepOutcome {

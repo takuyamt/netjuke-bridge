@@ -47,7 +47,12 @@ pub async fn dlna_description(
     xml_response(device_desc_xml())
 }
 
-pub async fn dlna_cds_scpd() -> Response {
+pub async fn dlna_cds_scpd(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    let ip = client_ip_str(addr);
+    let _ = st.dlna_tx.send(DlnaEvent::ContentDirectoryScpd { ip });
     xml_response(CDS_SCPD_XML.to_string())
 }
 
