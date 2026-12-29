@@ -109,16 +109,12 @@ fn default_browse_timeout() -> u64 { 5000 }
 fn default_stream_timeout() -> u64 { 10000 }
 fn default_search_direction() -> String { "up".to_string() }
 fn default_airplay_auto_boot() -> String {
-    match std::env::var("AIRPLAY_AUTO_BOOT")
+    let val = std::env::var("AIRPLAY_AUTO_BOOT")
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "dlna_only" | "power_and_dlna" => std::env::var("AIRPLAY_AUTO_BOOT")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase(),
+        .to_ascii_lowercase();
+    match val.as_str() {
+        "dlna_only" | "power_and_dlna" => val,
         _ => "off".to_string(),
     }
 }

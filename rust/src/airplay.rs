@@ -69,6 +69,15 @@ fn parse_rsa_pem_flexible(pem: &str) -> Result<RsaPrivateKey, String> {
 
 const AIRPLAY_AUTO_BOOT_COOLDOWN: Duration = Duration::from_secs(15);
 
+struct AirPlayCtx {
+    cfg: Arc<AppConfig>,
+    audio: Arc<AudioEngine>,
+    remo: Arc<RemoClient>,
+    automation: Arc<AutomationRunner>,
+    last_auto_boot: Arc<Mutex<Option<Instant>>>,
+    rsa_key: Option<Arc<RsaPrivateKey>>,
+}
+
 pub fn spawn_airplay(
     cfg: Arc<AppConfig>,
     audio: Arc<AudioEngine>,
@@ -132,31 +141,22 @@ pub fn spawn_airplay(
             cfg.airplay_sync_volume
         );
 
-        let last_auto_boot: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let ctx = Arc::new(AirPlayCtx {
+            cfg: Arc::clone(&cfg),
+            audio: Arc::clone(&audio),
+            remo: Arc::clone(&remo),
+            automation: Arc::clone(&automation),
+            last_auto_boot: Arc::new(Mutex::new(None)),
+            rsa_key,
+        });
 
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
                     println!("[AirPlay] RTSP client connected: {peer}");
-                    let cfg_c = Arc::clone(&cfg);
-                    let audio_c = Arc::clone(&audio);
-                    let remo_c = Arc::clone(&remo);
-                    let auto_c = Arc::clone(&automation);
-                    let last_boot_c = Arc::clone(&last_auto_boot);
-                    let key_c = rsa_key.clone();
+                    let ctx_c = Arc::clone(&ctx);
                     tokio::spawn(async move {
-                        if let Err(err) = handle_rtsp_client(
-                            stream,
-                            peer,
-                            cfg_c,
-                            audio_c,
-                            remo_c,
-                            auto_c,
-                            last_boot_c,
-                            key_c,
-                        )
-                        .await
-                        {
+                        if let Err(err) = handle_rtsp_client(stream, peer, ctx_c).await {
                             eprintln!("[AirPlay] RTSP session ({peer}) ended: {err}");
                         }
                     });
@@ -249,13 +249,16 @@ impl ActiveSession {
 async fn handle_rtsp_client(
     stream: TcpStream,
     peer: SocketAddr,
-    cfg: Arc<AppConfig>,
-    audio: Arc<AudioEngine>,
-    remo: Arc<RemoClient>,
-    automation: Arc<AutomationRunner>,
-    last_auto_boot: Arc<Mutex<Option<Instant>>>,
-    rsa_key: Option<Arc<RsaPrivateKey>>,
+    ctx: Arc<AirPlayCtx>,
 ) -> Result<(), String> {
+    let AirPlayCtx {
+        cfg,
+        audio,
+        remo,
+        automation,
+        last_auto_boot,
+        rsa_key,
+    } = ctx.as_ref();
     let local_ip = stream
         .local_addr()
         .map(|a| a.ip())
@@ -355,7 +358,7 @@ async fn handle_rtsp_client(
                 }
             }
             "SETUP" => {
-                session.stop_tasks_and_audio(&audio);
+                session.stop_tasks_and_audio(audio);
                 let audio_sock = match UdpSocket::bind("0.0.0.0:0").await {
                     Ok(s) => s,
                     Err(e) => break Err(format!("UDP audio bind failed: {e}")),
@@ -382,7 +385,7 @@ async fn handle_rtsp_client(
                     audio_sock,
                     session.codec.clone(),
                     session.crypto.clone(),
-                    Arc::clone(&audio),
+                    Arc::clone(audio),
                     Arc::clone(&session.live_gen),
                     Arc::clone(&session.flush_notify),
                 )));
@@ -411,7 +414,7 @@ async fn handle_rtsp_client(
                 };
                 let gen = audio.start_live_source(track);
                 session.live_gen.store(gen, Ordering::SeqCst);
-                maybe_trigger_airplay_auto_boot(&audio, &remo, &automation, &last_auto_boot);
+                maybe_trigger_airplay_auto_boot(audio, remo, automation, last_auto_boot);
                 extra_headers.push(("Audio-Latency".to_string(), "11025".to_string()));
             }
             "FLUSH" => {
@@ -450,7 +453,7 @@ async fn handle_rtsp_client(
             }
             "GET_PARAMETER" | "PAUSE" => {}
             "TEARDOWN" => {
-                session.stop_tasks_and_audio(&audio);
+                session.stop_tasks_and_audio(audio);
                 extra_headers.push(("Connection".to_string(), "close".to_string()));
                 close_after = true;
             }
@@ -472,7 +475,7 @@ async fn handle_rtsp_client(
         }
     };
 
-    session.stop_tasks_and_audio(&audio);
+    session.stop_tasks_and_audio(audio);
     println!("[AirPlay] RTSP client disconnected: {peer}");
     result
 }
