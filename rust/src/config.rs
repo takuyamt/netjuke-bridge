@@ -88,6 +88,7 @@ pub struct AppConfig {
     pub airplay_port: u16,
     pub airplay_key_path: PathBuf,
     pub airplay_sync_volume: bool,
+    pub airplay_gain_db: f64,
     pub disable_airplay: bool,
 }
 
@@ -178,6 +179,12 @@ impl AppConfig {
         let airplay_sync_volume = std::env::var("AIRPLAY_SYNC_VOLUME")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let airplay_gain_db = std::env::var("AIRPLAY_GAIN_DB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 9.0))
+            .unwrap_or(3.0);
         let disable_airplay = std::env::var("DISABLE_AIRPLAY")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -204,6 +211,7 @@ impl AppConfig {
             airplay_port,
             airplay_key_path,
             airplay_sync_volume,
+            airplay_gain_db,
             disable_airplay,
         }
     }

@@ -134,11 +134,12 @@ pub fn spawn_airplay(
         };
 
         println!(
-            "[AirPlay] RAOP receiver listening on {}:{} (rsa={}, sync_volume={})",
+            "[AirPlay] RAOP receiver listening on {}:{} (rsa={}, sync_volume={}, gain_db=+{:.1}dB)",
             cfg.local_ip,
             cfg.airplay_port,
             rsa_key.is_some(),
-            cfg.airplay_sync_volume
+            cfg.airplay_sync_volume,
+            cfg.airplay_gain_db
         );
 
         let ctx = Arc::new(AirPlayCtx {
@@ -406,6 +407,7 @@ async fn handle_rtsp_client(
                     control_peer,
                     session.codec.clone(),
                     session.crypto.clone(),
+                    cfg.airplay_gain_db,
                     Arc::clone(audio),
                     Arc::clone(&session.live_gen),
                     Arc::clone(&session.flush_notify),
@@ -474,6 +476,7 @@ async fn handle_rtsp_client(
                                     Some(f64::from(audio.snapshot().volume_pct));
                             }
                             let pct = airplay_db_to_volume_pct(vol_db);
+                            println!("[AirPlay] Volume: {vol_db:.1} dB -> {pct:.0}%");
                             audio.set_volume(pct);
                         }
                     }
@@ -677,6 +680,7 @@ async fn run_rtp_audio_loop(
     client_control: Option<SocketAddr>,
     codec: CodecConfig,
     crypto: Option<StreamCrypto>,
+    gain_db: f64,
     audio: Arc<AudioEngine>,
     live_gen: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
@@ -751,11 +755,23 @@ async fn run_rtp_audio_loop(
         }
         reorder.insert(seq, payload);
 
+        let gain_linear = if gain_db > 0.01 {
+            10.0_f64.powf(gain_db / 20.0)
+        } else {
+            1.0
+        };
+
         // Drain in-order packets once reorder buffer has enough depth (or next expected is ready)
         while let Some(exp) = expected_seq {
             if let Some(pkt) = reorder.remove(&exp) {
                 pcm_out.clear();
-                decode_audio_packet(&pkt, &mut alac_decoder, &mut alac_out, &mut pcm_out);
+                decode_audio_packet(
+                    &pkt,
+                    &mut alac_decoder,
+                    &mut alac_out,
+                    gain_linear,
+                    &mut pcm_out,
+                );
                 if !pcm_out.is_empty() && !audio.push_live_pcm(gen, &pcm_out) {
                     // Superseded by another source (nasne/YouTube) or stopped
                     live_gen
@@ -819,10 +835,30 @@ fn find_earliest_seq(map: &BTreeMap<u16, Vec<u8>>, base: u16) -> u16 {
         .unwrap_or(base)
 }
 
+/// Apply optional makeup gain with a smooth C1 soft-knee limiter above -1.4 dBFS
+/// so quiet AirPlay streams match loudnorm (-16 LUFS) loudness without hard-clipping peaks.
+#[inline]
+fn apply_soft_gain_i16(sample: i16, gain_linear: f64) -> i16 {
+    if (gain_linear - 1.0).abs() < 1e-6 {
+        return sample;
+    }
+    const THRESHOLD: f64 = 0.85;
+    const HEADROOM: f64 = 1.0 - THRESHOLD;
+    let x = (sample as f64 / 32768.0) * gain_linear;
+    let ax = x.abs();
+    let y = if ax <= THRESHOLD {
+        x
+    } else {
+        x.signum() * (THRESHOLD + HEADROOM * ((ax - THRESHOLD) / HEADROOM).tanh())
+    };
+    (y * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
 fn decode_audio_packet(
     payload: &[u8],
     alac_decoder: &mut Option<alac::Decoder>,
     alac_out: &mut [i16],
+    gain_linear: f64,
     pcm_s16be_out: &mut Vec<u8>,
 ) {
     if let Some(dec) = alac_decoder.as_mut() {
@@ -830,16 +866,24 @@ fn decode_audio_packet(
             Ok(decoded) => {
                 pcm_s16be_out.reserve(decoded.len() * 2);
                 for &s in decoded {
-                    pcm_s16be_out.extend_from_slice(&s.to_be_bytes());
+                    let out = apply_soft_gain_i16(s, gain_linear);
+                    pcm_s16be_out.extend_from_slice(&out.to_be_bytes());
                 }
             }
             Err(err) => {
                 eprintln!("[AirPlay] ALAC decode error: {err:?}");
             }
         }
-    } else {
+    } else if (gain_linear - 1.0).abs() < 1e-6 {
         // L16 RTP payload is already big-endian s16be
         pcm_s16be_out.extend_from_slice(payload);
+    } else {
+        pcm_s16be_out.reserve(payload.len());
+        for chunk in payload.as_chunks::<2>().0 {
+            let s = i16::from_be_bytes([chunk[0], chunk[1]]);
+            let out = apply_soft_gain_i16(s, gain_linear);
+            pcm_s16be_out.extend_from_slice(&out.to_be_bytes());
+        }
     }
 }
 
@@ -990,6 +1034,8 @@ fn parse_airplay_volume_db(text: &str) -> Option<f64> {
 }
 
 /// Map AirPlay volume (-144.0 = mute, -30.0..=0.0 dB) to Netjuke-Bridge slider (0..=100, -48dB..0dB).
+/// Uses a gentler 0.6x attenuation curve (-30 dB on iPhone -> -18 dB on slider) so mid-range iPhone
+/// volume stays comfortably audible alongside loudnorm-normalized nasne/YouTube tracks.
 fn airplay_db_to_volume_pct(db: f64) -> f64 {
     if db <= -144.0 {
         return 0.0;
@@ -997,7 +1043,8 @@ fn airplay_db_to_volume_pct(db: f64) -> f64 {
     if db >= 0.0 {
         return 100.0;
     }
-    ((1.0 + db / 48.0) * 100.0).clamp(0.0, 100.0).round()
+    let effective_db = (db * 0.6).clamp(-30.0, 0.0);
+    ((1.0 + effective_db / 48.0) * 100.0).clamp(0.0, 100.0).round()
 }
 
 /// Map Netjuke-Bridge slider (0..=100) back to AirPlay volume dB (-144.0 = mute, -30.0..=0.0).
@@ -1008,7 +1055,8 @@ fn volume_pct_to_airplay_db(pct: f64) -> f64 {
     if pct >= 100.0 {
         return 0.0;
     }
-    (-48.0 * (1.0 - pct / 100.0)).clamp(-30.0, 0.0)
+    let slider_db = -48.0 * (1.0 - pct / 100.0);
+    (slider_db / 0.6).clamp(-30.0, 0.0)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1158,11 +1206,20 @@ mod tests {
     fn test_airplay_volume_mapping() {
         assert_eq!(airplay_db_to_volume_pct(-144.0), 0.0);
         assert_eq!(airplay_db_to_volume_pct(0.0), 100.0);
-        assert_eq!(airplay_db_to_volume_pct(-24.0), 50.0);
+        // -20 dB * 0.6 = -12 dB -> 75% on -48dB slider
+        assert_eq!(airplay_db_to_volume_pct(-20.0), 75.0);
         assert_eq!(parse_airplay_volume_db("volume: -12.5\r\n"), Some(-12.5));
         assert_eq!(volume_pct_to_airplay_db(0.0), -144.0);
         assert_eq!(volume_pct_to_airplay_db(100.0), 0.0);
-        assert_eq!(volume_pct_to_airplay_db(50.0), -24.0);
+        assert!((volume_pct_to_airplay_db(75.0) - (-20.0)).abs() < 1e-6);
+
+        // Soft-knee makeup gain: 1.0 is bit-perfect; +3dB boosts quiet linearly and limits peaks
+        assert_eq!(apply_soft_gain_i16(12345, 1.0), 12345);
+        let gain_3db = 10.0_f64.powf(3.0 / 20.0);
+        let boosted = apply_soft_gain_i16(1000, gain_3db);
+        assert!((boosted - 1413).abs() <= 1, "boosted={boosted}");
+        let limited = apply_soft_gain_i16(i16::MAX, gain_3db);
+        assert!(limited < i16::MAX && limited > 30000, "limited={limited}");
     }
 
     #[test]
