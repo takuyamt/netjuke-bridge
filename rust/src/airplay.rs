@@ -700,7 +700,7 @@ async fn run_rtp_audio_loop(
     let mut last_resend_seq: Option<u16> = None;
     let mut audio_buf = [0u8; 8192];
     let mut ctrl_buf = [0u8; 8192];
-    let mut alac_out = vec![0i32; 4096 * 2];
+    let mut alac_out = vec![0i16; 4096 * 2];
     let mut pcm_out: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
@@ -822,15 +822,14 @@ fn find_earliest_seq(map: &BTreeMap<u16, Vec<u8>>, base: u16) -> u16 {
 fn decode_audio_packet(
     payload: &[u8],
     alac_decoder: &mut Option<alac::Decoder>,
-    alac_out: &mut [i32],
+    alac_out: &mut [i16],
     pcm_s16be_out: &mut Vec<u8>,
 ) {
     if let Some(dec) = alac_decoder.as_mut() {
         match dec.decode_packet(payload, alac_out) {
             Ok(decoded) => {
                 pcm_s16be_out.reserve(decoded.len() * 2);
-                for &sample in decoded {
-                    let s = sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                for &s in decoded {
                     pcm_s16be_out.extend_from_slice(&s.to_be_bytes());
                 }
             }
