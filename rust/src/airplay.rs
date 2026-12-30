@@ -216,6 +216,8 @@ struct ActiveSession {
     crypto: Option<StreamCrypto>,
     live_gen: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
+    flush_seq: Arc<Mutex<Option<u16>>>,
+    established: bool,
     saved_volume_pct: Option<f64>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -227,12 +229,15 @@ impl ActiveSession {
             crypto: None,
             live_gen: Arc::new(AtomicU64::new(0)),
             flush_notify: Arc::new(Notify::new()),
+            flush_seq: Arc::new(Mutex::new(None)),
+            established: false,
             saved_volume_pct: None,
             tasks: Vec::new(),
         }
     }
 
     fn stop_tasks_and_audio(&mut self, audio: &AudioEngine) {
+        self.established = false;
         for h in self.tasks.drain(..) {
             h.abort();
         }
@@ -317,6 +322,7 @@ async fn handle_rtsp_client(
         }
 
         let cseq = headers.get("cseq").cloned().unwrap_or_else(|| "1".to_string());
+        println!("[AirPlay] RTSP {method} (CSeq={cseq}) from {peer}");
         let mut extra_headers: Vec<(String, String)> = Vec::new();
 
         if let (Some(challenge), Some(ref key)) = (headers.get("apple-challenge"), &rsa_key) {
@@ -327,6 +333,7 @@ async fn handle_rtsp_client(
         }
 
         let mut status_line = "RTSP/1.0 200 OK";
+        let mut resp_body: Option<String> = None;
         let mut close_after = false;
 
         match method.as_str() {
@@ -334,6 +341,10 @@ async fn handle_rtsp_client(
                 extra_headers.push((
                     "Public".to_string(),
                     "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER".to_string(),
+                ));
+                extra_headers.push((
+                    "Audio-Jack-Status".to_string(),
+                    "connected; type=analog".to_string(),
                 ));
             }
             "ANNOUNCE" => {
@@ -358,6 +369,12 @@ async fn handle_rtsp_client(
                 }
             }
             "SETUP" => {
+                let req_transport = headers.get("transport").cloned().unwrap_or_default();
+                println!("[AirPlay] SETUP Transport from {peer}: {req_transport}");
+                let has_interleaved = req_transport.contains("interleaved=0-1");
+                let client_timing_port = parse_transport_port(&req_transport, "timing_port");
+                let client_control_port = parse_transport_port(&req_transport, "control_port");
+
                 session.stop_tasks_and_audio(audio);
                 let audio_sock = match UdpSocket::bind("0.0.0.0:0").await {
                     Ok(s) => s,
@@ -376,27 +393,41 @@ async fn handle_rtsp_client(
                 let control_port = control_sock.local_addr().map(|a| a.port()).unwrap_or(0);
                 let timing_port = timing_sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
-                // Spawn timing responder (NTP-style AirPlay clock sync)
-                session.tasks.push(tokio::spawn(run_timing_loop(timing_sock)));
-                // Drain control socket cleanly
-                session.tasks.push(tokio::spawn(run_control_drain(control_sock)));
-                // Spawn RTP audio receiver
+                let timing_peer = client_timing_port.map(|p| SocketAddr::new(peer.ip(), p));
+                let control_peer = client_control_port.map(|p| SocketAddr::new(peer.ip(), p));
+                // Spawn periodic timing poller/responder (NTP-style AirPlay clock sync)
+                session
+                    .tasks
+                    .push(tokio::spawn(run_timing_loop(timing_sock, timing_peer)));
+                // Spawn RTP audio + control (0x55 resend request / 0x56 retransmitted audio) receiver
                 session.tasks.push(tokio::spawn(run_rtp_audio_loop(
                     audio_sock,
+                    control_sock,
+                    control_peer,
                     session.codec.clone(),
                     session.crypto.clone(),
                     Arc::clone(audio),
                     Arc::clone(&session.live_gen),
                     Arc::clone(&session.flush_notify),
+                    Arc::clone(&session.flush_seq),
                 )));
 
+                let interleaved_part = if has_interleaved {
+                    "interleaved=0-1;"
+                } else {
+                    ""
+                };
                 extra_headers.push((
                     "Transport".to_string(),
                     format!(
-                        "RTP/AVP/UDP;unicast;mode=record;server_port={audio_port};control_port={control_port};timing_port={timing_port}"
+                        "RTP/AVP/UDP;unicast;{interleaved_part}mode=record;server_port={audio_port};control_port={control_port};timing_port={timing_port}"
                     ),
                 ));
-                extra_headers.push(("Session".to_string(), "1".to_string()));
+                extra_headers.push((
+                    "Audio-Jack-Status".to_string(),
+                    "connected; type=analog".to_string(),
+                ));
+                session.established = true;
                 println!(
                     "[AirPlay] SETUP complete: audio={audio_port}, control={control_port}, timing={timing_port}"
                 );
@@ -419,6 +450,10 @@ async fn handle_rtsp_client(
                 extra_headers.push(("Audio-Latency".to_string(), "11025".to_string()));
             }
             "FLUSH" => {
+                let next_seq = headers
+                    .get("rtp-info")
+                    .and_then(|v| parse_rtp_info_seq(v));
+                *lock_or_recover(&session.flush_seq) = next_seq;
                 let gen = session.live_gen.load(Ordering::SeqCst);
                 if gen != 0 {
                     audio.flush_live_pcm(gen);
@@ -452,7 +487,18 @@ async fn handle_rtsp_client(
                     }
                 }
             }
-            "GET_PARAMETER" | "PAUSE" => {}
+            "GET_PARAMETER" => {
+                let req_body = String::from_utf8_lossy(&body);
+                if req_body.lines().any(|l| l.trim().eq_ignore_ascii_case("volume")) {
+                    let cur_pct = f64::from(audio.snapshot().volume_pct);
+                    let vol_db = volume_pct_to_airplay_db(cur_pct);
+                    let payload = format!("volume: {vol_db:.6}\r\n");
+                    extra_headers.push(("Content-Type".to_string(), "text/parameters".to_string()));
+                    extra_headers.push(("Content-Length".to_string(), payload.len().to_string()));
+                    resp_body = Some(payload);
+                }
+            }
+            "PAUSE" => {}
             "TEARDOWN" => {
                 session.stop_tasks_and_audio(audio);
                 extra_headers.push(("Connection".to_string(), "close".to_string()));
@@ -463,11 +509,18 @@ async fn handle_rtsp_client(
             }
         }
 
+        if session.established {
+            extra_headers.push(("Session".to_string(), "1".to_string()));
+        }
+
         let mut resp = format!("{status_line}\r\nCSeq: {cseq}\r\nServer: AirTunes/130.14\r\n");
         for (k, v) in extra_headers {
             resp.push_str(&format!("{k}: {v}\r\n"));
         }
         resp.push_str("\r\n");
+        if let Some(ref b) = resp_body {
+            resp.push_str(b);
+        }
         if let Err(e) = write_half.write_all(resp.as_bytes()).await {
             break Err(format!("write error: {e}"));
         }
@@ -524,46 +577,110 @@ fn maybe_trigger_airplay_auto_boot(
     }
 }
 
-async fn run_timing_loop(sock: UdpSocket) {
+fn parse_transport_port(transport: &str, key: &str) -> Option<u16> {
+    let prefix = format!("{key}=");
+    for part in transport.split(';') {
+        let t = part.trim();
+        if let Some(val) = t.strip_prefix(&prefix) {
+            if let Ok(p) = val.trim().parse::<u16>() {
+                if p > 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_rtp_info_seq(rtp_info: &str) -> Option<u16> {
+    for part in rtp_info.split(';') {
+        let t = part.trim();
+        if let Some(val) = t.strip_prefix("seq=") {
+            if let Ok(seq) = val.trim().parse::<u16>() {
+                return Some(seq);
+            }
+        }
+    }
+    None
+}
+
+fn build_resend_request(first_seq: u16, count: u16) -> [u8; 8] {
+    let mut pkt = [0u8; 8];
+    pkt[0] = 0x80;
+    pkt[1] = 0xD5; // 0x80 | 0x55 RAOP resend request
+    pkt[2] = 0x00;
+    pkt[3] = 0x01;
+    pkt[4..6].copy_from_slice(&first_seq.to_be_bytes());
+    pkt[6..8].copy_from_slice(&count.to_be_bytes());
+    pkt
+}
+
+async fn send_timing_request(sock: &UdpSocket, dest: SocketAddr) {
+    let now_ntp = current_ntp_timestamp();
+    let mut req = [0u8; 32];
+    req[0] = 0x80;
+    req[1] = 0xD2; // 0x80 | 0x52 timing request
+    req[2] = 0x00;
+    req[3] = 0x07;
+    req[24..32].copy_from_slice(&now_ntp.to_be_bytes());
+    let _ = sock.send_to(&req, dest).await;
+}
+
+async fn run_timing_loop(sock: UdpSocket, client_timing: Option<SocketAddr>) {
+    let mut poll_interval = tokio::time::interval(Duration::from_secs(3));
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut logged_first = false;
     let mut buf = [0u8; 64];
+
     loop {
-        let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
-            continue;
-        };
-        // AirPlay timing request: 32 bytes, payload type 0x52 (0x80 0xD2 ...)
-        if len >= 32 && (buf[1] & 0x7F) == 0x52 {
-            let now_ntp = current_ntp_timestamp();
-            let mut resp = [0u8; 32];
-            resp[0] = 0x80;
-            resp[1] = 0xD3; // 0x80 | 0x53 timing response
-            resp[2] = 0x00;
-            resp[3] = 0x07;
-            // Reference timestamp <- client's transmit timestamp (bytes 24..32)
-            resp[8..16].copy_from_slice(&buf[24..32]);
-            // Receive timestamp & Transmit timestamp <- now
-            resp[16..24].copy_from_slice(&now_ntp.to_be_bytes());
-            resp[24..32].copy_from_slice(&now_ntp.to_be_bytes());
-            let _ = sock.send_to(&resp, peer).await;
+        tokio::select! {
+            _ = poll_interval.tick(), if client_timing.is_some() => {
+                if let Some(dest) = client_timing {
+                    send_timing_request(&sock, dest).await;
+                }
+            }
+            res = sock.recv_from(&mut buf) => {
+                let Ok((len, peer)) = res else {
+                    continue;
+                };
+                if !logged_first {
+                    logged_first = true;
+                    println!(
+                        "[AirPlay] Timing UDP packet received from {peer} ({len}B, pt=0x{:02x})",
+                        if len > 1 { buf[1] & 0x7F } else { 0 }
+                    );
+                }
+                // AirPlay timing request: 32 bytes, payload type 0x52 (0x80 0xD2 ...)
+                if len >= 32 && (buf[1] & 0x7F) == 0x52 {
+                    let now_ntp = current_ntp_timestamp();
+                    let mut resp = [0u8; 32];
+                    resp[0] = 0x80;
+                    resp[1] = 0xD3; // 0x80 | 0x53 timing response
+                    resp[2] = 0x00;
+                    resp[3] = 0x07;
+                    // Reference timestamp <- client's transmit timestamp (bytes 24..32)
+                    resp[8..16].copy_from_slice(&buf[24..32]);
+                    // Receive timestamp & Transmit timestamp <- now
+                    resp[16..24].copy_from_slice(&now_ntp.to_be_bytes());
+                    resp[24..32].copy_from_slice(&now_ntp.to_be_bytes());
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            }
         }
     }
 }
 
-async fn run_control_drain(sock: UdpSocket) {
-    let mut buf = [0u8; 2048];
-    loop {
-        if sock.recv_from(&mut buf).await.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn run_rtp_audio_loop(
-    sock: UdpSocket,
+    audio_sock: UdpSocket,
+    control_sock: UdpSocket,
+    client_control: Option<SocketAddr>,
     codec: CodecConfig,
     crypto: Option<StreamCrypto>,
     audio: Arc<AudioEngine>,
     live_gen: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
+    flush_seq: Arc<Mutex<Option<u16>>>,
 ) {
     let mut alac_decoder = match &codec {
         CodecConfig::Alac(cookie) => match alac::AlacConfig::from_cookie(cookie) {
@@ -577,79 +694,109 @@ async fn run_rtp_audio_loop(
     };
 
     const JITTER_PACKETS: usize = 6; // ~48ms reorder window (352 samples/pkt @ 44.1kHz ≈ 8ms/pkt)
+    const MAX_RESEND_COUNT: u16 = 16;
     let mut reorder: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut expected_seq: Option<u16> = None;
-    let mut recv_buf = [0u8; 8192];
+    let mut last_resend_seq: Option<u16> = None;
+    let mut audio_buf = [0u8; 8192];
+    let mut ctrl_buf = [0u8; 8192];
     let mut alac_out = vec![0i32; 4096 * 2];
     let mut pcm_out: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        tokio::select! {
+        let packet_opt: Option<(u16, Vec<u8>)> = tokio::select! {
             _ = flush_notify.notified() => {
                 reorder.clear();
-                expected_seq = None;
+                expected_seq = lock_or_recover(&flush_seq).take();
+                last_resend_seq = None;
                 continue;
             }
-            res = sock.recv_from(&mut recv_buf) => {
-                let Ok((len, _)) = res else {
-                    continue;
-                };
-                if len <= 12 {
-                    continue;
-                }
-                let pt = recv_buf[1] & 0x7F;
-                // 0x60 = realtime audio, 0x56 = retransmitted audio (has extra 4-byte header)
-                let (seq, payload_offset) = if pt == 0x60 {
-                    (u16::from_be_bytes([recv_buf[2], recv_buf[3]]), 12usize)
-                } else if pt == 0x56 && len > 16 {
-                    (u16::from_be_bytes([recv_buf[6], recv_buf[7]]), 16usize)
-                } else {
-                    continue;
-                };
+            res = audio_sock.recv_from(&mut audio_buf) => {
+                res.ok().and_then(|(len, _)| extract_rtp_audio(&audio_buf[..len]))
+            }
+            res = control_sock.recv_from(&mut ctrl_buf) => {
+                // Retransmitted audio (pt == 0x56) arrives on control_sock
+                res.ok().and_then(|(len, _)| extract_rtp_audio(&ctrl_buf[..len]))
+            }
+        };
 
-                let gen = live_gen.load(Ordering::SeqCst);
-                if gen == 0 {
-                    continue;
-                }
+        let Some((seq, mut payload)) = packet_opt else {
+            continue;
+        };
 
-                let mut payload = recv_buf[payload_offset..len].to_vec();
-                if let Some(ref c) = crypto {
-                    decrypt_raop_payload(&c.key, &c.iv, &mut payload);
-                }
+        let gen = live_gen.load(Ordering::SeqCst);
+        if gen == 0 {
+            continue;
+        }
 
-                if let Some(exp) = expected_seq {
-                    if !should_accept_rtp_seq(seq, exp, &reorder) {
-                        continue;
-                    }
-                } else {
-                    expected_seq = Some(seq);
-                }
-                reorder.insert(seq, payload);
+        if let Some(ref c) = crypto {
+            decrypt_raop_payload(&c.key, &c.iv, &mut payload);
+        }
 
-                // Drain in-order packets once reorder buffer has enough depth (or next expected is ready)
-                while let Some(exp) = expected_seq {
-                    if let Some(pkt) = reorder.remove(&exp) {
-                        pcm_out.clear();
-                        decode_audio_packet(&pkt, &mut alac_decoder, &mut alac_out, &mut pcm_out);
-                        if !pcm_out.is_empty() && !audio.push_live_pcm(gen, &pcm_out) {
-                            // Superseded by another source (nasne/YouTube) or stopped
-                            live_gen.compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
-                            reorder.clear();
-                            expected_seq = None;
-                            break;
-                        }
-                        expected_seq = Some(exp.wrapping_add(1));
-                    } else if reorder.len() >= JITTER_PACKETS {
-                        // Missing packet exceeded jitter window -> advance to earliest future buffered seq
-                        let next_avail = find_earliest_seq(&reorder, exp);
-                        reorder.retain(|&k, _| k.wrapping_sub(next_avail) < 0x8000);
-                        expected_seq = Some(next_avail);
-                    } else {
-                        break;
-                    }
+        if let Some(exp) = expected_seq {
+            if !should_accept_rtp_seq(seq, exp, &reorder) {
+                continue;
+            }
+            // Request retransmission if a gap is detected on the wire
+            let gap = seq.wrapping_sub(exp);
+            if gap > 0 && gap <= MAX_RESEND_COUNT && last_resend_seq != Some(exp) {
+                if let Some(dest) = client_control {
+                    let req = build_resend_request(exp, gap);
+                    let _ = control_sock.send_to(&req, dest).await;
+                    last_resend_seq = Some(exp);
                 }
             }
+        } else {
+            expected_seq = Some(seq);
         }
+        reorder.insert(seq, payload);
+
+        // Drain in-order packets once reorder buffer has enough depth (or next expected is ready)
+        while let Some(exp) = expected_seq {
+            if let Some(pkt) = reorder.remove(&exp) {
+                pcm_out.clear();
+                decode_audio_packet(&pkt, &mut alac_decoder, &mut alac_out, &mut pcm_out);
+                if !pcm_out.is_empty() && !audio.push_live_pcm(gen, &pcm_out) {
+                    // Superseded by another source (nasne/YouTube) or stopped
+                    live_gen
+                        .compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst)
+                        .ok();
+                    reorder.clear();
+                    expected_seq = None;
+                    last_resend_seq = None;
+                    break;
+                }
+                expected_seq = Some(exp.wrapping_add(1));
+                if last_resend_seq == Some(exp) {
+                    last_resend_seq = None;
+                }
+            } else if reorder.len() >= JITTER_PACKETS {
+                // Missing packet exceeded jitter window -> advance to earliest future buffered seq
+                let next_avail = find_earliest_seq(&reorder, exp);
+                reorder.retain(|&k, _| k.wrapping_sub(next_avail) < 0x8000);
+                expected_seq = Some(next_avail);
+                last_resend_seq = None;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_rtp_audio(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if buf.len() <= 12 {
+        return None;
+    }
+    let pt = buf[1] & 0x7F;
+    // 0x60 = realtime audio, 0x56 = retransmitted audio (has extra 4-byte header)
+    if pt == 0x60 {
+        let seq = u16::from_be_bytes([buf[2], buf[3]]);
+        Some((seq, buf[12..].to_vec()))
+    } else if pt == 0x56 && buf.len() > 16 {
+        let seq = u16::from_be_bytes([buf[6], buf[7]]);
+        Some((seq, buf[16..].to_vec()))
+    } else {
+        None
     }
 }
 
@@ -854,6 +1001,17 @@ fn airplay_db_to_volume_pct(db: f64) -> f64 {
     ((1.0 + db / 48.0) * 100.0).clamp(0.0, 100.0).round()
 }
 
+/// Map Netjuke-Bridge slider (0..=100) back to AirPlay volume dB (-144.0 = mute, -30.0..=0.0).
+fn volume_pct_to_airplay_db(pct: f64) -> f64 {
+    if pct <= 0.0 {
+        return -144.0;
+    }
+    if pct >= 100.0 {
+        return 0.0;
+    }
+    (-48.0 * (1.0 - pct / 100.0)).clamp(-30.0, 0.0)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DmapMetadata {
     title: Option<String>,
@@ -1003,6 +1161,9 @@ mod tests {
         assert_eq!(airplay_db_to_volume_pct(0.0), 100.0);
         assert_eq!(airplay_db_to_volume_pct(-24.0), 50.0);
         assert_eq!(parse_airplay_volume_db("volume: -12.5\r\n"), Some(-12.5));
+        assert_eq!(volume_pct_to_airplay_db(0.0), -144.0);
+        assert_eq!(volume_pct_to_airplay_db(100.0), 0.0);
+        assert_eq!(volume_pct_to_airplay_db(50.0), -24.0);
     }
 
     #[test]
@@ -1023,5 +1184,11 @@ mod tests {
         reorder.insert(95, vec![0]);
         reorder.insert(104, vec![2]);
         assert_eq!(find_earliest_seq(&reorder, 100), 102);
+
+        // FLUSH RTP-Info seq & resend request packet
+        assert_eq!(parse_rtp_info_seq("seq=12345;rtptime=98765432"), Some(12345));
+        assert_eq!(parse_rtp_info_seq("rtptime=98765432"), None);
+        let req = build_resend_request(0x1234, 3);
+        assert_eq!(req, [0x80, 0xD5, 0x00, 0x01, 0x12, 0x34, 0x00, 0x03]);
     }
 }
