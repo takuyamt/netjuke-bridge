@@ -706,6 +706,11 @@ async fn run_rtp_audio_loop(
     let mut ctrl_buf = [0u8; 8192];
     let mut alac_out = vec![0i16; 4096 * 2];
     let mut pcm_out: Vec<u8> = Vec::with_capacity(4096);
+    let gain_linear = if gain_db > 0.01 {
+        10.0_f64.powf(gain_db / 20.0)
+    } else {
+        1.0
+    };
 
     loop {
         let packet_opt: Option<(u16, Vec<u8>)> = tokio::select! {
@@ -754,12 +759,6 @@ async fn run_rtp_audio_loop(
             expected_seq = Some(seq);
         }
         reorder.insert(seq, payload);
-
-        let gain_linear = if gain_db > 0.01 {
-            10.0_f64.powf(gain_db / 20.0)
-        } else {
-            1.0
-        };
 
         // Drain in-order packets once reorder buffer has enough depth (or next expected is ready)
         while let Some(exp) = expected_seq {
