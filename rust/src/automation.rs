@@ -42,6 +42,8 @@ pub struct AutomationStatus {
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
     pub pending_play: Option<PendingPlayStatus>,
+    #[serde(default)]
+    pub trace: Vec<String>,
 }
 
 struct RunnerInner {
@@ -52,6 +54,7 @@ struct RunnerInner {
     started_at: Option<u64>,
     finished_at: Option<u64>,
     pending_play: Option<PlayOptions>,
+    trace: Vec<String>,
     run_id: u64,
     cancel_tx: Option<watch::Sender<bool>>,
 }
@@ -94,6 +97,7 @@ impl AutomationRunner {
                 started_at: None,
                 finished_at: None,
                 pending_play: None,
+                trace: Vec::new(),
                 run_id: 0,
                 cancel_tx: None,
             }),
@@ -127,7 +131,20 @@ impl AutomationRunner {
                     .map(|v| v.len().saturating_sub(1))
                     .unwrap_or_else(|| p.queue_ids.as_ref().map(|v| v.len()).unwrap_or(0)),
             }),
+            trace: g.trace.clone(),
         }
+    }
+
+    fn push_trace(&self, run_id: u64, msg: String) {
+        let mut g = lock_or_recover(&self.inner);
+        if g.run_id != run_id || g.trace.len() >= 80 {
+            return;
+        }
+        let elapsed = g
+            .started_at
+            .map(|s| now_ms().saturating_sub(s))
+            .unwrap_or(0);
+        g.trace.push(format!("+{elapsed}ms {msg}"));
     }
 
     fn set_step(&self, run_id: u64, step: &str, message: String) {
@@ -138,6 +155,13 @@ impl AutomationRunner {
             }
             g.step = step.to_string();
             g.message = message.clone();
+            if g.trace.len() < 80 {
+                let elapsed = g
+                    .started_at
+                    .map(|s| now_ms().saturating_sub(s))
+                    .unwrap_or(0);
+                g.trace.push(format!("+{elapsed}ms [{step}] {message}"));
+            }
         }
         println!("[Automation] [{step}] {message}");
     }
@@ -149,6 +173,16 @@ impl AutomationRunner {
     ) -> Result<(), ExecErr> {
         if *cancel_rx.borrow() {
             return Err(ExecErr::Cancelled);
+        }
+        {
+            let mut g = lock_or_recover(&self.inner);
+            if g.trace.len() < 80 {
+                let elapsed = g
+                    .started_at
+                    .map(|s| now_ms().saturating_sub(s))
+                    .unwrap_or(0);
+                g.trace.push(format!("+{elapsed}ms send_key: {key}"));
+            }
         }
         self.remo.send_key(key).await.map_err(ExecErr::Failed)?;
         if *cancel_rx.borrow() {
@@ -268,6 +302,7 @@ impl AutomationRunner {
             g.started_at = Some(now_ms());
             g.finished_at = None;
             g.pending_play = play_opts;
+            g.trace.clear();
             g.cancel_tx = Some(cancel_tx);
             (g.run_id, Self::status_from(&g))
         };
@@ -326,7 +361,26 @@ impl AutomationRunner {
     }
 
     async fn execute(self: Arc<Self>, run_id: u64, skip_power_on: bool, mut cancel_rx: watch::Receiver<bool>) {
+        // Record DLNA events into `status.trace` for diagnosing real-device boot sequences.
+        let mut ev_rx = self.dlna_tx.subscribe();
+        let trace_runner = Arc::clone(&self);
+        let mut trace_cancel = cancel_rx.clone();
+        let trace_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = trace_cancel.changed() => break,
+                    res = ev_rx.recv() => match res {
+                        Ok(ev) => trace_runner.push_trace(run_id, format!("dlna: {ev:?}")),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            trace_runner.push_trace(run_id, format!("dlna: lagged {n}"));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
         let res = self.execute_inner(run_id, skip_power_on, &mut cancel_rx).await;
+        trace_task.abort();
         match res {
             Ok(()) => {}
             Err(ExecErr::Cancelled) => {}
@@ -439,6 +493,11 @@ impl AutomationRunner {
             "power_on",
             "NAS-D55HD の電源ON信号を送信しています...".to_string(),
         );
+        // Wake Nature Remo Local API with a non-destructive GET before sending toggle `power`.
+        self.remo.warmup_local().await;
+        if *cancel_rx.borrow() {
+            return Err(ExecErr::Cancelled);
+        }
         self.send_key_checked("power", cancel_rx).await?;
 
         let settle = nj.min_boot_wait_ms.min(nj.boot_wait_ms);
@@ -472,7 +531,7 @@ impl AutomationRunner {
             // follow-up Browse(0) instead of waiting the full remaining boot_wait_ms.
             let already_discovered = !target_ip.is_empty() && (sig.seen_desc || sig.seen_cds);
             let wait_ms = if already_discovered {
-                remaining.min(1500)
+                remaining.min(4000)
             } else {
                 remaining
             };
@@ -508,15 +567,26 @@ impl AutomationRunner {
                         "boot_wait",
                         format!("NAS-D55HD のネットワーク応答を検知しました ({ev_name})"),
                     );
-                    Self::sleep_cancellable(1000, cancel_rx)
-                        .await
-                        .map_err(|_| ExecErr::Cancelled)?;
+                    // Wait actively for Browse(0)/Browse(Live) (auto-selected last server)
+                    // instead of a short blind sleep that can miss it and exit the folder.
+                    let post_ev = Self::wait_event(
+                        track_rx,
+                        remaining.min(4000),
+                        cancel_rx,
+                        |ev| {
+                            is_server_browse(target_ip, ev)
+                                || matches!(ev, DlnaEvent::StreamConnected { ip } if ip_matches(target_ip, ip))
+                        },
+                    )
+                    .await
+                    .map_err(|_| ExecErr::Cancelled)?;
                     if self.audio.is_connected() {
                         self.finish_success(run_id).await;
                         return Ok(StepOutcome::Connected);
                     }
-                    // Catch Browse(0)/Browse(Live) arriving right after Description/MSearch
-                    if drain_dlna_signals(track_rx, target_ip).seen_browse {
+                    if post_ev.as_ref().is_some_and(|e| is_server_browse(target_ip, e))
+                        || drain_dlna_signals(track_rx, target_ip).seen_browse
+                    {
                         return self.finish_power_on_server_ready(run_id, cancel_rx).await;
                     }
                 }
@@ -707,7 +777,21 @@ impl AutomationRunner {
             }
 
             if attempt < nj.max_server_search_tries {
-                for key in ["back", move_key] {
+                // If attempt 1 failed in reverse mode, NAS-D55HD may have auto-entered the previous
+                // server (e.g. `nasne`), so `up` -> `enter` landed inside its subfolder (e.g. フォト).
+                // Pressing `back` twice escapes subfolder -> `nasne` root -> server list, then `up`
+                // wraps to `Netjuke-Bridge` at the bottom.
+                let recovery_keys: &[&str] = if reverse_search && attempt == 1 {
+                    self.set_step(
+                        run_id,
+                        "find_server",
+                        "前回サーバー（nasne等）の階層から抜けてサーバー一覧へ戻っています...".to_string(),
+                    );
+                    &["back", "back", move_key]
+                } else {
+                    &["back", move_key]
+                };
+                for &key in recovery_keys {
                     self.send_key_checked(key, cancel_rx).await?;
                     Self::sleep_cancellable(nj.key_interval_ms, cancel_rx)
                         .await
