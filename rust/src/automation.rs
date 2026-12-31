@@ -355,53 +355,82 @@ impl AutomationRunner {
         let cfg = self.remo.get_config_snapshot();
         let nj = cfg.netjuke;
 
-        if !skip_power_on
-            && matches!(
-                self.step_power_on(run_id, &nj, cancel_rx).await?,
-                StepOutcome::Connected
-            )
-        {
-            return Ok(());
+        // Subscribe before power_on so Browse(0)/Browse(Live) arriving during boot wait are not missed.
+        let mut track_rx = self.dlna_tx.subscribe();
+        let mut server_ready = false;
+
+        if !skip_power_on {
+            match self
+                .step_power_on(run_id, &nj, &mut track_rx, cancel_rx)
+                .await?
+            {
+                StepOutcome::Connected => return Ok(()),
+                StepOutcome::ServerReady => server_ready = true,
+                StepOutcome::Continue => {}
+            }
         }
         if self.audio.is_connected() {
             self.finish_success(run_id).await;
             return Ok(());
         }
 
-        let open_seq: Vec<SequenceStep> = if cfg.sequences.open_dlna_menu.is_empty() {
-            vec![SequenceStep {
-                key: "home_network".to_string(),
-                delay_ms: 2500,
-            }]
-        } else {
-            cfg.sequences.open_dlna_menu
-        };
+        if !server_ready {
+            let open_seq: Vec<SequenceStep> = if cfg.sequences.open_dlna_menu.is_empty() {
+                vec![SequenceStep {
+                    key: "home_network".to_string(),
+                    delay_ms: 2500,
+                }]
+            } else {
+                cfg.sequences.open_dlna_menu
+            };
 
-        let mut track_rx = self.dlna_tx.subscribe();
-        let found_server = match self
-            .step_open_dlna_menu(run_id, &nj.ip, &open_seq, &mut track_rx, cancel_rx)
-            .await?
-        {
-            MenuOpenOutcome::Connected => return Ok(()),
-            MenuOpenOutcome::Ready { found_server } => found_server,
-        };
+            let found_server = match self
+                .step_open_dlna_menu(run_id, &nj.ip, &open_seq, &mut track_rx, cancel_rx)
+                .await?
+            {
+                MenuOpenOutcome::Connected => return Ok(()),
+                MenuOpenOutcome::Ready { found_server } => found_server,
+            };
 
-        if matches!(
-            self.step_find_server(run_id, &nj, found_server, &mut track_rx, cancel_rx)
-                .await?,
-            StepOutcome::Connected
-        ) {
-            return Ok(());
+            if matches!(
+                self.step_find_server(run_id, &nj, found_server, &mut track_rx, cancel_rx)
+                    .await?,
+                StepOutcome::Connected
+            ) {
+                return Ok(());
+            }
         }
 
-        self.step_enter_and_start_stream(run_id, &nj, cancel_rx)
+        self.step_enter_and_start_stream(run_id, &nj, server_ready, cancel_rx)
             .await
+    }
+
+    async fn finish_power_on_server_ready(
+        &self,
+        run_id: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<StepOutcome, ExecErr> {
+        self.set_step(
+            run_id,
+            "boot_wait",
+            "前回表示していた Netjuke-Bridge への自動接続を検知しました (dlna:browse)".to_string(),
+        );
+        // Allow NAS-D55HD a short moment to finish rendering the folder screen before sending `down`.
+        Self::sleep_cancellable(1000, cancel_rx)
+            .await
+            .map_err(|_| ExecErr::Cancelled)?;
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(StepOutcome::Connected);
+        }
+        Ok(StepOutcome::ServerReady)
     }
 
     async fn step_power_on(
         &self,
         run_id: u64,
         nj: &NetjukeConfig,
+        track_rx: &mut broadcast::Receiver<DlnaEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<StepOutcome, ExecErr> {
         let target_ip = nj.ip.as_str();
@@ -426,20 +455,48 @@ impl AutomationRunner {
                 .map_err(|_| ExecErr::Cancelled)?;
         }
 
+        if self.audio.is_connected() {
+            self.finish_success(run_id).await;
+            return Ok(StepOutcome::Connected);
+        }
+
+        // Check events that already arrived during min_boot_wait_ms before entering wait_event.
+        let sig = drain_dlna_signals(track_rx, target_ip);
+        if sig.seen_browse {
+            return self.finish_power_on_server_ready(run_id, cancel_rx).await;
+        }
+
         let remaining = nj.boot_wait_ms.saturating_sub(settle);
         if remaining > 0 && !self.audio.is_connected() {
-            let mut rx = self.dlna_tx.subscribe();
-            let ev = Self::wait_event(&mut rx, remaining, cancel_rx, |ev| match ev {
-                DlnaEvent::StreamConnected { ip } => ip_matches(target_ip, ip),
-                DlnaEvent::Description { ip } | DlnaEvent::SsdpMSearch { ip } => {
-                    !target_ip.is_empty() && ip_matches(target_ip, ip)
+            // If Description/CDS already arrived from target_ip during settle, wait briefly for a
+            // follow-up Browse(0) instead of waiting the full remaining boot_wait_ms.
+            let already_discovered = !target_ip.is_empty() && (sig.seen_desc || sig.seen_cds);
+            let wait_ms = if already_discovered {
+                remaining.min(1500)
+            } else {
+                remaining
+            };
+            let ev = Self::wait_event(track_rx, wait_ms, cancel_rx, |ev| {
+                if is_server_browse(target_ip, ev) {
+                    return true;
                 }
-                _ => false,
+                match ev {
+                    DlnaEvent::StreamConnected { ip } => ip_matches(target_ip, ip),
+                    DlnaEvent::Description { ip } | DlnaEvent::SsdpMSearch { ip }
+                        if !already_discovered =>
+                    {
+                        !target_ip.is_empty() && ip_matches(target_ip, ip)
+                    }
+                    _ => false,
+                }
             })
             .await
             .map_err(|_| ExecErr::Cancelled)?;
 
             if let Some(matched) = ev {
+                if is_server_browse(target_ip, &matched) {
+                    return self.finish_power_on_server_ready(run_id, cancel_rx).await;
+                }
                 if !matches!(matched, DlnaEvent::StreamConnected { .. }) {
                     let ev_name = match matched {
                         DlnaEvent::Description { .. } => "dlna:description",
@@ -454,7 +511,17 @@ impl AutomationRunner {
                     Self::sleep_cancellable(1000, cancel_rx)
                         .await
                         .map_err(|_| ExecErr::Cancelled)?;
+                    if self.audio.is_connected() {
+                        self.finish_success(run_id).await;
+                        return Ok(StepOutcome::Connected);
+                    }
+                    // Catch Browse(0)/Browse(Live) arriving right after Description/MSearch
+                    if drain_dlna_signals(track_rx, target_ip).seen_browse {
+                        return self.finish_power_on_server_ready(run_id, cancel_rx).await;
+                    }
                 }
+            } else if drain_dlna_signals(track_rx, target_ip).seen_browse {
+                return self.finish_power_on_server_ready(run_id, cancel_rx).await;
             }
         }
 
@@ -672,6 +739,7 @@ impl AutomationRunner {
         &self,
         run_id: u64,
         nj: &NetjukeConfig,
+        skipped_home_network: bool,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(), ExecErr> {
         let target_ip = nj.ip.as_str();
@@ -718,9 +786,15 @@ impl AutomationRunner {
         .map_err(|_| ExecErr::Cancelled)?;
 
         if stream_ev.is_none() && !self.audio.is_connected() {
-            return Err(ExecErr::Failed(
-                "NAS-D55HD からのストリーム接続を検知できませんでした（タイムアウト）".to_string(),
-            ));
+            eprintln!(
+                "[Automation] Stream connect timeout (skipped_home_network={skipped_home_network})"
+            );
+            let msg = if skipped_home_network {
+                "NAS-D55HD からのストリーム接続を検知できませんでした（前回サーバー自動選択として home_network をスキップ後にタイムアウト）"
+            } else {
+                "NAS-D55HD からのストリーム接続を検知できませんでした（タイムアウト）"
+            };
+            return Err(ExecErr::Failed(msg.to_string()));
         }
 
         self.finish_success(run_id).await;
@@ -776,6 +850,10 @@ fn is_direct_browse(target_ip: &str, ev: &DlnaEvent, obj_id: &str) -> bool {
     }
 }
 
+fn is_server_browse(target_ip: &str, ev: &DlnaEvent) -> bool {
+    is_direct_browse(target_ip, ev, "0") || is_direct_browse(target_ip, ev, "Live")
+}
+
 struct DlnaSignals {
     seen_browse: bool,
     seen_desc: bool,
@@ -791,9 +869,7 @@ fn drain_dlna_signals(rx: &mut broadcast::Receiver<DlnaEvent>, target_ip: &str) 
     loop {
         match rx.try_recv() {
             Ok(ev) => {
-                if is_direct_browse(target_ip, &ev, "0")
-                    || is_direct_browse(target_ip, &ev, "Live")
-                {
+                if is_server_browse(target_ip, &ev) {
                     sig.seen_browse = true;
                 } else if matches!(&ev, DlnaEvent::ContentDirectoryScpd { ip } if ip_matches(target_ip, ip))
                 {
@@ -813,6 +889,7 @@ fn drain_dlna_signals(rx: &mut broadcast::Receiver<DlnaEvent>, target_ip: &str) 
 enum StepOutcome {
     Continue,
     Connected,
+    ServerReady,
 }
 
 enum MenuOpenOutcome {
@@ -823,4 +900,53 @@ enum MenuOpenOutcome {
 enum ExecErr {
     Cancelled,
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drain_dlna_signals_detects_browse_during_boot_wait() {
+        let (tx, mut rx) = broadcast::channel::<DlnaEvent>(16);
+        let _ = tx.send(DlnaEvent::Description {
+            ip: "192.168.11.20".to_string(),
+        });
+        let _ = tx.send(DlnaEvent::ContentDirectoryScpd {
+            ip: "192.168.11.20".to_string(),
+        });
+        let _ = tx.send(DlnaEvent::Browse {
+            ip: "192.168.11.20".to_string(),
+            object_id: "0".to_string(),
+            browse_flag: "BrowseDirectChildren".to_string(),
+        });
+
+        let sig = drain_dlna_signals(&mut rx, "192.168.11.20");
+        assert!(sig.seen_desc);
+        assert!(sig.seen_cds);
+        assert!(sig.seen_browse);
+    }
+
+    #[test]
+    fn test_is_server_browse_filters_ip_and_flag() {
+        let direct_0 = DlnaEvent::Browse {
+            ip: "192.168.11.20".to_string(),
+            object_id: "0".to_string(),
+            browse_flag: "BrowseDirectChildren".to_string(),
+        };
+        let metadata_0 = DlnaEvent::Browse {
+            ip: "192.168.11.20".to_string(),
+            object_id: "0".to_string(),
+            browse_flag: "BrowseMetadata".to_string(),
+        };
+        let other_ip = DlnaEvent::Browse {
+            ip: "192.168.11.99".to_string(),
+            object_id: "Live".to_string(),
+            browse_flag: "BrowseDirectChildren".to_string(),
+        };
+
+        assert!(is_server_browse("192.168.11.20", &direct_0));
+        assert!(!is_server_browse("192.168.11.20", &metadata_0));
+        assert!(!is_server_browse("192.168.11.20", &other_ip));
+    }
 }
