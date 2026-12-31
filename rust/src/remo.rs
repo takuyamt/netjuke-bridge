@@ -634,6 +634,58 @@ impl RemoClient {
         })
     }
 
+    /// Non-destructive warm-up for Nature Remo Local API (ESP32 Wi-Fi power-save / stalled first HTTP).
+    /// Any HTTP response (including 404 when no IR signal is buffered) means the device is awake.
+    pub async fn warmup_local(&self) {
+        let (mode, local_ip) = {
+            let cfg = lock_or_recover(&self.config);
+            (cfg.mode.clone(), cfg.local.ip.clone())
+        };
+        if mode == "cloud" || local_ip.is_empty() {
+            return;
+        }
+        let Ok((host, port)) = validate_local_host_port(&local_ip) else {
+            return;
+        };
+        let url = format!("http://{host}:{port}/messages");
+        const WARMUP_ATTEMPTS: usize = 2;
+        const WARMUP_TIMEOUT: Duration = Duration::from_secs(2);
+        const WARMUP_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+        for attempt in 1..=WARMUP_ATTEMPTS {
+            let started = std::time::Instant::now();
+            match self
+                .local_http
+                .get(&url)
+                .header("X-Requested-With", "local")
+                .header("Connection", "close")
+                .timeout(WARMUP_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(res) => {
+                    println!(
+                        "[Remo] Local API warmup OK (HTTP {}, {}ms, attempt {attempt}/{WARMUP_ATTEMPTS})",
+                        res.status().as_u16(),
+                        started.elapsed().as_millis()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[Remo] Local API warmup failed (attempt {attempt}/{WARMUP_ATTEMPTS}, {}ms): {e} (is_connect={}, is_timeout={})",
+                        started.elapsed().as_millis(),
+                        e.is_connect(),
+                        e.is_timeout()
+                    );
+                    if attempt < WARMUP_ATTEMPTS {
+                        tokio::time::sleep(WARMUP_RETRY_DELAY).await;
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn send_key(&self, key_name: &str) -> Result<Value, String> {
         let cfg = lock_or_recover(&self.config).clone();
         if cfg.mode == "cloud" {
@@ -657,7 +709,7 @@ impl RemoClient {
 
         const MAX_RETRIES: usize = 2;
         const RETRY_DELAY: Duration = Duration::from_millis(300);
-        const REQ_TIMEOUT: Duration = Duration::from_secs(5);
+        const REQ_TIMEOUT: Duration = Duration::from_secs(8);
 
         let mut last_err = String::new();
         let mut response = None;
