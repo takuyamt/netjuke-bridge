@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, PlayerState};
 use crate::automation::{AutomationRunner, AutomationStartOptions};
 use crate::config::{lock_or_recover, AppConfig, FRIENDLY_NAME};
 use crate::nasne::Track;
@@ -75,6 +75,7 @@ struct AirPlayCtx {
     remo: Arc<RemoClient>,
     automation: Arc<AutomationRunner>,
     last_auto_boot: Arc<Mutex<Option<Instant>>>,
+    auto_off_seq: Arc<AtomicU64>,
     rsa_key: Option<Arc<RsaPrivateKey>>,
 }
 
@@ -148,6 +149,7 @@ pub fn spawn_airplay(
             remo: Arc::clone(&remo),
             automation: Arc::clone(&automation),
             last_auto_boot: Arc::new(Mutex::new(None)),
+            auto_off_seq: Arc::new(AtomicU64::new(0)),
             rsa_key,
         });
 
@@ -263,6 +265,7 @@ async fn handle_rtsp_client(
         remo,
         automation,
         last_auto_boot,
+        auto_off_seq,
         rsa_key,
     } = ctx.as_ref();
     let local_ip = stream
@@ -272,6 +275,7 @@ async fn handle_rtsp_client(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut session = ActiveSession::new();
+    let mut had_session = false;
 
     let result = loop {
         let mut request_line = String::new();
@@ -430,6 +434,10 @@ async fn handle_rtsp_client(
                     "connected; type=analog".to_string(),
                 ));
                 session.established = true;
+                had_session = true;
+                // Cancel any pending disconnect auto power-off when a new AirPlay session sets up.
+                auto_off_seq.fetch_add(1, Ordering::SeqCst);
+                maybe_trigger_airplay_auto_boot(audio, remo, automation, last_auto_boot);
                 println!(
                     "[AirPlay] SETUP complete: audio={audio_port}, control={control_port}, timing={timing_port}"
                 );
@@ -448,6 +456,8 @@ async fn handle_rtsp_client(
                 };
                 let gen = audio.start_live_source(track);
                 session.live_gen.store(gen, Ordering::SeqCst);
+                had_session = true;
+                auto_off_seq.fetch_add(1, Ordering::SeqCst);
                 maybe_trigger_airplay_auto_boot(audio, remo, automation, last_auto_boot);
                 extra_headers.push(("Audio-Latency".to_string(), "11025".to_string()));
             }
@@ -533,8 +543,61 @@ async fn handle_rtsp_client(
     };
 
     session.stop_tasks_and_audio(audio);
+    if had_session {
+        schedule_airplay_auto_off(audio, remo, automation, auto_off_seq);
+    }
     println!("[AirPlay] RTSP client disconnected: {peer}");
     result
+}
+
+fn schedule_airplay_auto_off(
+    audio: &Arc<AudioEngine>,
+    remo: &Arc<RemoClient>,
+    automation: &Arc<AutomationRunner>,
+    auto_off_seq: &Arc<AtomicU64>,
+) {
+    let delay_sec = remo.get_airplay_auto_off_delay_sec();
+    if delay_sec == 0 {
+        return;
+    }
+    let my_seq = auto_off_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let audio = Arc::clone(audio);
+    let remo = Arc::clone(remo);
+    let automation = Arc::clone(automation);
+    let seq = Arc::clone(auto_off_seq);
+
+    println!("[AirPlay] Auto power-off scheduled in {delay_sec}s (seq={my_seq})");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(delay_sec)).await;
+        if seq.load(Ordering::SeqCst) != my_seq {
+            println!("[AirPlay] Auto power-off cancelled (reconnected, seq={my_seq})");
+            return;
+        }
+        if remo.get_airplay_auto_off_delay_sec() == 0 {
+            return;
+        }
+        if automation.get_status().state == "running" {
+            let _ = automation.cancel();
+            return;
+        }
+        // Only send toggle `power` when NAS-D55HD is actually connected and nothing else is playing.
+        if !audio.is_connected() || audio.snapshot().state != PlayerState::Stopped {
+            println!("[AirPlay] Auto power-off skipped (connected={}, state={})", audio.is_connected(), audio.snapshot().state.as_str());
+            return;
+        }
+        audio.stop();
+        remo.warmup_local().await;
+        if seq.load(Ordering::SeqCst) != my_seq
+            || !audio.is_connected()
+            || audio.snapshot().state != PlayerState::Stopped
+        {
+            return;
+        }
+        match remo.send_key("power").await {
+            Ok(_) => println!("[AirPlay] Auto power-off sent (seq={my_seq})"),
+            Err(err) => eprintln!("[AirPlay] Auto power-off failed: {err}"),
+        }
+    });
 }
 
 fn maybe_trigger_airplay_auto_boot(

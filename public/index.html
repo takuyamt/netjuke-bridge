@@ -180,11 +180,20 @@
           </select>
         </div>
         <div class="set-row">
-          <div class="set-lbl">AirPlay 接続時<small>再生開始で自動起動（トグル電源注意）</small></div>
+          <div class="set-lbl">AirPlay 接続時<small>接続開始で自動起動（トグル電源注意）</small></div>
           <select id="airplayAutoBootMode" onchange="saveAirplayAutoBootPref()">
             <option value="off">自動起動しない</option>
             <option value="dlna_only">DLNA接続のみ</option>
             <option value="power_and_dlna">電源ON＋DLNA</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <div class="set-lbl">AirPlay 切断時<small>再生中でなければ自動で電源OFF</small></div>
+          <select id="airplayAutoOffDelay" onchange="saveAirplayAutoOffPref()">
+            <option value="0">何もしない</option>
+            <option value="30">30秒後に電源OFF</option>
+            <option value="60">1分後に電源OFF</option>
+            <option value="180">3分後に電源OFF</option>
           </select>
         </div>
         <div class="set-row">
