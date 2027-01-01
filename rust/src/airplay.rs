@@ -941,8 +941,11 @@ async fn run_rtp_audio_loop(
                 res.ok().and_then(|(len, _)| extract_rtp_audio(&audio_buf[..len]))
             }
             res = control_sock.recv_from(&mut ctrl_buf) => {
-                // Retransmitted audio (pt == 0x56) arrives on control_sock
-                res.ok().and_then(|(len, _)| extract_rtp_audio(&ctrl_buf[..len]))
+                // Sync (pt == 0x54) and retransmitted audio (pt == 0x56) arrive on control_sock
+                res.ok().and_then(|(len, _)| {
+                    activity.touch();
+                    extract_rtp_audio(&ctrl_buf[..len])
+                })
             }
         };
 

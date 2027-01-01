@@ -94,10 +94,16 @@ async fn main() {
     index_all_nasnes(&catalog, &http_client);
     spawn_youtube_bookmark_warmup(Arc::clone(&state));
 
+    let airplay_for_shutdown = Arc::clone(&state.airplay);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("[System] Ctrl+C received; shutting down...");
+    })
     .await
     .expect("HTTP server error");
+    let _ = tokio::task::spawn_blocking(move || airplay_for_shutdown.shutdown()).await;
 }
