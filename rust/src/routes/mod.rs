@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::airplay::AirPlayHandle;
 use crate::audio::AudioEngine;
 use crate::automation::AutomationRunner;
 use crate::config::AppConfig;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub yt_bookmarks: Arc<YoutubeBookmarkStore>,
     pub yt_stream_cache: Arc<YoutubeStreamCache>,
     pub dlna_tx: broadcast::Sender<DlnaEvent>,
+    pub airplay: Arc<AirPlayHandle>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {

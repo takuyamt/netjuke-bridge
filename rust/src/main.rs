@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use crate::airplay::spawn_airplay;
+use crate::airplay::{spawn_airplay, AirPlayHandle};
 use crate::audio::AudioEngine;
 use crate::automation::AutomationRunner;
 use crate::config::AppConfig;
@@ -41,6 +41,7 @@ async fn main() {
     let remo = RemoClient::new(cfg.remo_config_path.clone(), http_client.clone());
     let automation = AutomationRunner::new(Arc::clone(&remo), dlna_tx.clone(), Arc::clone(&audio));
     let yt_bookmarks = YoutubeBookmarkStore::new(cfg.youtube_bookmarks_path.clone());
+    let airplay_handle = Arc::new(AirPlayHandle::new());
 
     let state = Arc::new(AppState {
         cfg: Arc::clone(&cfg),
@@ -52,6 +53,7 @@ async fn main() {
         yt_bookmarks,
         yt_stream_cache,
         dlna_tx: dlna_tx.clone(),
+        airplay: Arc::clone(&airplay_handle),
     });
 
     let app = build_router(Arc::clone(&state));
@@ -87,14 +89,21 @@ async fn main() {
         Arc::clone(&state.audio),
         Arc::clone(&state.remo),
         Arc::clone(&state.automation),
+        airplay_handle,
     );
     index_all_nasnes(&catalog, &http_client);
     spawn_youtube_bookmark_warmup(Arc::clone(&state));
 
+    let airplay_for_shutdown = Arc::clone(&state.airplay);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("[System] Ctrl+C received; shutting down...");
+    })
     .await
     .expect("HTTP server error");
+    let _ = tokio::task::spawn_blocking(move || airplay_for_shutdown.shutdown()).await;
 }
