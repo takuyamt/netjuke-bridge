@@ -236,8 +236,10 @@ pub async fn api_shutdown(
     println!("[System] Shutdown requested from {addr}; stopping playback and exiting...");
     st.audio.stop();
     let _ = st.automation.cancel();
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let st_c = Arc::clone(&st);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = tokio::task::spawn_blocking(move || st_c.airplay.shutdown()).await;
         std::process::exit(0);
     });
     (StatusCode::OK, Json(json!({ "ok": true })))

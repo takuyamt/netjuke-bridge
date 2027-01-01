@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +68,69 @@ fn parse_rsa_pem_flexible(pem: &str) -> Result<RsaPrivateKey, String> {
 }
 
 const AIRPLAY_AUTO_BOOT_COOLDOWN: Duration = Duration::from_secs(15);
+const AIRPLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const AIRPLAY_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+
+pub struct AirPlayHandle {
+    mdns: Arc<Mutex<Option<ServiceDaemon>>>,
+}
+
+impl AirPlayHandle {
+    pub fn new() -> Self {
+        Self {
+            mdns: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(daemon) = lock_or_recover(&self.mdns).take() {
+            match daemon.shutdown() {
+                Ok(rx) => {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                    println!("[AirPlay] mDNS daemon shut down (goodbye sent)");
+                }
+                Err(err) => eprintln!("[AirPlay] mDNS shutdown warning: {err}"),
+            }
+        }
+    }
+}
+
+struct ActivityTracker {
+    started: Instant,
+    last_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last_ms = self.last_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+}
+
+fn configure_rtsp_keepalive(stream: &TcpStream) {
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    if let Err(err) = sock_ref.set_tcp_keepalive(&keepalive) {
+        eprintln!("[AirPlay] Failed to set TCP keepalive: {err}");
+    }
+}
+
+type SessionCancelSlot = Arc<Mutex<Option<(u64, Arc<Notify>)>>>;
 
 struct AirPlayCtx {
     cfg: Arc<AppConfig>,
@@ -76,6 +139,9 @@ struct AirPlayCtx {
     automation: Arc<AutomationRunner>,
     last_auto_boot: Arc<Mutex<Option<Instant>>>,
     auto_off_seq: Arc<AtomicU64>,
+    active_sessions: Arc<AtomicUsize>,
+    next_session_id: Arc<AtomicU64>,
+    current_session_cancel: SessionCancelSlot,
     rsa_key: Option<Arc<RsaPrivateKey>>,
 }
 
@@ -84,6 +150,7 @@ pub fn spawn_airplay(
     audio: Arc<AudioEngine>,
     remo: Arc<RemoClient>,
     automation: Arc<AutomationRunner>,
+    handle: Arc<AirPlayHandle>,
 ) {
     if cfg.disable_airplay {
         println!("[AirPlay] Disabled via DISABLE_AIRPLAY");
@@ -125,14 +192,15 @@ pub fn spawn_airplay(
             }
         };
 
-        // Keep ServiceDaemon alive for the lifetime of this task so mDNS stays registered
-        let _mdns = match register_raop_mdns(cfg.local_ip, cfg.airplay_port, rsa_key.is_some()) {
-            Ok(d) => Some(d),
+        // Store ServiceDaemon in AirPlayHandle so mDNS stays registered and sends goodbye on shutdown
+        match register_raop_mdns(cfg.local_ip, cfg.airplay_port, rsa_key.is_some()) {
+            Ok(d) => {
+                *lock_or_recover(&handle.mdns) = Some(d);
+            }
             Err(err) => {
                 eprintln!("[AirPlay] mDNS registration failed: {err}");
-                None
             }
-        };
+        }
 
         println!(
             "[AirPlay] RAOP receiver listening on {}:{} (rsa={}, sync_volume={}, gain_db=+{:.1}dB)",
@@ -150,6 +218,9 @@ pub fn spawn_airplay(
             automation: Arc::clone(&automation),
             last_auto_boot: Arc::new(Mutex::new(None)),
             auto_off_seq: Arc::new(AtomicU64::new(0)),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            next_session_id: Arc::new(AtomicU64::new(0)),
+            current_session_cancel: Arc::new(Mutex::new(None)),
             rsa_key,
         });
 
@@ -255,7 +326,7 @@ impl ActiveSession {
         let gen = self.live_gen.swap(0, Ordering::SeqCst);
         let stopped_active = gen != 0 && audio.stop_live_source(gen);
         if let Some(prev_vol) = self.saved_volume_pct.take() {
-            if stopped_active {
+            if stopped_active || (gen == 0 && audio.snapshot().state == PlayerState::Stopped) {
                 audio.set_volume(prev_vol);
             }
         }
@@ -274,8 +345,12 @@ async fn handle_rtsp_client(
         automation,
         last_auto_boot,
         auto_off_seq,
+        active_sessions,
+        next_session_id,
+        current_session_cancel,
         rsa_key,
     } = ctx.as_ref();
+    configure_rtsp_keepalive(&stream);
     let local_ip = stream
         .local_addr()
         .map(|a| a.ip())
@@ -284,17 +359,41 @@ async fn handle_rtsp_client(
     let mut reader = BufReader::new(read_half);
     let mut session = ActiveSession::new();
     let mut had_session = false;
+    let session_id = next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let session_cancel = Arc::new(Notify::new());
+    let activity = Arc::new(ActivityTracker::new());
+    let mut watchdog = tokio::time::interval(AIRPLAY_WATCHDOG_INTERVAL);
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut request_line = String::new();
 
     let result = loop {
-        let mut request_line = String::new();
-        let n = match reader.read_line(&mut request_line).await {
-            Ok(n) => n,
-            Err(e) => break Err(format!("read error: {e}")),
+        let n = tokio::select! {
+            _ = session_cancel.notified() => {
+                println!("[AirPlay] RTSP session ({peer}) preempted by a newer client");
+                break Ok(());
+            }
+            _ = watchdog.tick() => {
+                if activity.idle_duration() >= AIRPLAY_IDLE_TIMEOUT {
+                    break Err(format!(
+                        "session timed out after {}s without RTSP/RTP/Timing activity",
+                        AIRPLAY_IDLE_TIMEOUT.as_secs()
+                    ));
+                }
+                continue;
+            }
+            res = reader.read_line(&mut request_line) => {
+                match res {
+                    Ok(n) => n,
+                    Err(e) => break Err(format!("read error: {e}")),
+                }
+            }
         };
         if n == 0 {
             break Ok(());
         }
-        let req_trimmed = request_line.trim();
+        activity.touch();
+        let req_trimmed = request_line.trim().to_string();
+        request_line.clear();
         if req_trimmed.is_empty() {
             continue;
         }
@@ -410,9 +509,11 @@ async fn handle_rtsp_client(
                 let timing_peer = client_timing_port.map(|p| SocketAddr::new(peer.ip(), p));
                 let control_peer = client_control_port.map(|p| SocketAddr::new(peer.ip(), p));
                 // Spawn periodic timing poller/responder (NTP-style AirPlay clock sync)
-                session
-                    .tasks
-                    .push(tokio::spawn(run_timing_loop(timing_sock, timing_peer)));
+                session.tasks.push(tokio::spawn(run_timing_loop(
+                    timing_sock,
+                    timing_peer,
+                    Arc::clone(&activity),
+                )));
                 // Spawn RTP audio + control (0x55 resend request / 0x56 retransmitted audio) receiver
                 session.tasks.push(tokio::spawn(run_rtp_audio_loop(
                     audio_sock,
@@ -425,6 +526,7 @@ async fn handle_rtsp_client(
                     Arc::clone(&session.live_gen),
                     Arc::clone(&session.flush_notify),
                     Arc::clone(&session.flush_seq),
+                    Arc::clone(&activity),
                 )));
 
                 let interleaved_part = if has_interleaved {
@@ -443,7 +545,17 @@ async fn handle_rtsp_client(
                     "connected; type=analog".to_string(),
                 ));
                 session.established = true;
-                had_session = true;
+                if !had_session {
+                    had_session = true;
+                    active_sessions.fetch_add(1, Ordering::SeqCst);
+                    let prev = lock_or_recover(current_session_cancel)
+                        .replace((session_id, Arc::clone(&session_cancel)));
+                    if let Some((prev_id, prev_cancel)) = prev {
+                        if prev_id != session_id {
+                            prev_cancel.notify_one();
+                        }
+                    }
+                }
                 // Cancel any pending disconnect auto power-off when a new AirPlay session sets up.
                 auto_off_seq.fetch_add(1, Ordering::SeqCst);
                 maybe_trigger_airplay_auto_boot(audio, remo, automation, last_auto_boot);
@@ -465,7 +577,17 @@ async fn handle_rtsp_client(
                 };
                 let gen = audio.start_live_source(track);
                 session.live_gen.store(gen, Ordering::SeqCst);
-                had_session = true;
+                if !had_session {
+                    had_session = true;
+                    active_sessions.fetch_add(1, Ordering::SeqCst);
+                    let prev = lock_or_recover(current_session_cancel)
+                        .replace((session_id, Arc::clone(&session_cancel)));
+                    if let Some((prev_id, prev_cancel)) = prev {
+                        if prev_id != session_id {
+                            prev_cancel.notify_one();
+                        }
+                    }
+                }
                 auto_off_seq.fetch_add(1, Ordering::SeqCst);
                 maybe_trigger_airplay_auto_boot(audio, remo, automation, last_auto_boot);
                 extra_headers.push(("Audio-Latency".to_string(), "11025".to_string()));
@@ -554,7 +676,18 @@ async fn handle_rtsp_client(
 
     session.stop_tasks_and_audio(audio);
     if had_session {
-        schedule_airplay_auto_off(audio, remo, automation, auto_off_seq);
+        {
+            let mut cur = lock_or_recover(current_session_cancel);
+            if cur.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                *cur = None;
+            }
+        }
+        let remaining = active_sessions
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining == 0 {
+            schedule_airplay_auto_off(audio, remo, automation, auto_off_seq, active_sessions);
+        }
     }
     println!("[AirPlay] RTSP client disconnected: {peer}");
     result
@@ -565,6 +698,7 @@ fn schedule_airplay_auto_off(
     remo: &Arc<RemoClient>,
     automation: &Arc<AutomationRunner>,
     auto_off_seq: &Arc<AtomicU64>,
+    active_sessions: &Arc<AtomicUsize>,
 ) {
     let delay_sec = remo.get_airplay_auto_off_delay_sec();
     if delay_sec == 0 {
@@ -575,11 +709,12 @@ fn schedule_airplay_auto_off(
     let remo = Arc::clone(remo);
     let automation = Arc::clone(automation);
     let seq = Arc::clone(auto_off_seq);
+    let active_sessions = Arc::clone(active_sessions);
 
     println!("[AirPlay] Auto power-off scheduled in {delay_sec}s (seq={my_seq})");
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(delay_sec)).await;
-        if seq.load(Ordering::SeqCst) != my_seq {
+        if seq.load(Ordering::SeqCst) != my_seq || active_sessions.load(Ordering::SeqCst) > 0 {
             println!("[AirPlay] Auto power-off cancelled (reconnected, seq={my_seq})");
             return;
         }
@@ -598,6 +733,9 @@ fn schedule_airplay_auto_off(
         audio.stop();
         remo.warmup_local().await;
         if seq.load(Ordering::SeqCst) != my_seq
+            || active_sessions.load(Ordering::SeqCst) > 0
+            || remo.get_airplay_auto_off_delay_sec() == 0
+            || automation.get_status().state == "running"
             || !audio.is_connected()
             || audio.snapshot().state != PlayerState::Stopped
         {
@@ -702,7 +840,11 @@ async fn send_timing_request(sock: &UdpSocket, dest: SocketAddr) {
     let _ = sock.send_to(&req, dest).await;
 }
 
-async fn run_timing_loop(sock: UdpSocket, client_timing: Option<SocketAddr>) {
+async fn run_timing_loop(
+    sock: UdpSocket,
+    client_timing: Option<SocketAddr>,
+    activity: Arc<ActivityTracker>,
+) {
     let mut poll_interval = tokio::time::interval(Duration::from_secs(3));
     poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut logged_first = false;
@@ -719,6 +861,7 @@ async fn run_timing_loop(sock: UdpSocket, client_timing: Option<SocketAddr>) {
                 let Ok((len, peer)) = res else {
                     continue;
                 };
+                activity.touch();
                 if !logged_first {
                     logged_first = true;
                     println!(
@@ -758,6 +901,7 @@ async fn run_rtp_audio_loop(
     live_gen: Arc<AtomicU64>,
     flush_notify: Arc<Notify>,
     flush_seq: Arc<Mutex<Option<u16>>>,
+    activity: Arc<ActivityTracker>,
 ) {
     let mut alac_decoder = match &codec {
         CodecConfig::Alac(cookie) => match alac::AlacConfig::from_cookie(cookie) {
@@ -805,6 +949,7 @@ async fn run_rtp_audio_loop(
         let Some((seq, mut payload)) = packet_opt else {
             continue;
         };
+        activity.touch();
 
         let gen = live_gen.load(Ordering::SeqCst);
         if gen == 0 {
@@ -1318,5 +1463,18 @@ mod tests {
         assert_eq!(parse_rtp_info_seq("rtptime=98765432"), None);
         let req = build_resend_request(0x1234, 3);
         assert_eq!(req, [0x80, 0xD5, 0x00, 0x01, 0x12, 0x34, 0x00, 0x03]);
+    }
+
+    #[test]
+    fn test_activity_tracker_and_handle_shutdown() {
+        let tracker = ActivityTracker::new();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(tracker.idle_duration() >= Duration::from_millis(20));
+        tracker.touch();
+        assert!(tracker.idle_duration() < Duration::from_millis(20));
+
+        // Shutting down an AirPlayHandle without a registered daemon must be a safe no-op.
+        let handle = AirPlayHandle::new();
+        handle.shutdown();
     }
 }
