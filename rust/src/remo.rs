@@ -99,6 +99,8 @@ pub struct NetjukeConfig {
     pub server_search_direction: String,
     #[serde(default = "default_airplay_auto_boot")]
     pub airplay_auto_boot: String,
+    #[serde(default)]
+    pub airplay_auto_off_delay_sec: u64,
 }
 
 fn default_boot_wait() -> u64 { 15000 }
@@ -131,6 +133,7 @@ impl Default for NetjukeConfig {
             stream_timeout_ms: default_stream_timeout(),
             server_search_direction: default_search_direction(),
             airplay_auto_boot: default_airplay_auto_boot(),
+            airplay_auto_off_delay_sec: 0,
         }
     }
 }
@@ -303,6 +306,11 @@ impl RemoClient {
             "dlna_only" | "power_and_dlna" => guard.netjuke.airplay_auto_boot.clone(),
             _ => "off".to_string(),
         }
+    }
+
+    pub fn get_airplay_auto_off_delay_sec(&self) -> u64 {
+        let guard = lock_or_recover(&self.config);
+        guard.netjuke.airplay_auto_off_delay_sec.min(600)
     }
 
     pub fn get_cloud_token(&self, cfg: &RemoConfig) -> String {
@@ -495,6 +503,13 @@ impl RemoClient {
                 if m == "off" || m == "dlna_only" || m == "power_and_dlna" {
                     cfg.netjuke.airplay_auto_boot = m;
                 }
+            }
+            if let Some(sec) = nj
+                .get("airplayAutoOffDelaySec")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+            {
+                cfg.netjuke.airplay_auto_off_delay_sec = (sec.round() as u64).min(600);
             }
         }
         if let Some(seq) = obj.get("sequences").and_then(|v| v.as_object()) {

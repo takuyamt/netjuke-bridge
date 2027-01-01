@@ -351,6 +351,10 @@ async function pollStatus() {
     if (apBootSel && s.airplayAutoBoot && document.activeElement !== apBootSel) {
       apBootSel.value = s.airplayAutoBoot;
     }
+    const apOffSel = document.getElementById('airplayAutoOffDelay');
+    if (apOffSel && typeof s.airplayAutoOffDelaySec === 'number' && document.activeElement !== apOffSel) {
+      apOffSel.value = String(s.airplayAutoOffDelaySec);
+    }
 
     renderQueue(s.queue || [], s.queueCount || 0);
     renderHistory(s.history || []);
@@ -1256,6 +1260,20 @@ async function saveAirplayAutoBootPref() {
   const res = await api('/api/remo/config', 'POST', { netjuke: { airplayAutoBoot: mode } });
   if (res && res.ok) {
     showToast('AirPlay 接続時の自動起動設定を保存しました');
+  } else {
+    showNoticeBanner(`設定保存に失敗: ${(res && res.error) || '不明なエラー'}`, 'error');
+  }
+  pollStatus();
+}
+
+async function saveAirplayAutoOffPref() {
+  const sel = document.getElementById('airplayAutoOffDelay');
+  if (!sel) return;
+  const sec = Number(sel.value) || 0;
+  statusSeq += 1;
+  const res = await api('/api/remo/config', 'POST', { netjuke: { airplayAutoOffDelaySec: sec } });
+  if (res && res.ok) {
+    showToast(sec > 0 ? `AirPlay 切断 ${sec}秒後に電源OFF` : 'AirPlay 切断時の自動電源OFFを無効化しました');
   } else {
     showNoticeBanner(`設定保存に失敗: ${(res && res.error) || '不明なエラー'}`, 'error');
   }
