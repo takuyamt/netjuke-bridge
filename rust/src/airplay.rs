@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use aes::cipher::{generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::{Oaep, Pkcs1v15Sign, RsaPrivateKey};
@@ -179,6 +179,14 @@ fn register_raop_mdns(
     has_rsa_key: bool,
 ) -> Result<ServiceDaemon, String> {
     let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
+    // Restrict mDNS to the configured local IPv4 interface so unrelated/virtual NICs
+    // and IPv6 interfaces do not bind UDP 5353 unnecessarily.
+    if let Err(err) = mdns.disable_interface(IfKind::All) {
+        eprintln!("[AirPlay] mDNS disable_interface(All) warning: {err}");
+    } else if let Err(err) = mdns.enable_interface(IpAddr::V4(local_ip)) {
+        eprintln!("[AirPlay] mDNS enable_interface({local_ip}) failed ({err}); falling back to IPv4");
+        let _ = mdns.enable_interface(IfKind::IPv4);
+    }
     let instance_name = format!("{AIRPLAY_MAC_HEX}@{FRIENDLY_NAME}");
     let host_name = "netjuke-bridge.local.";
     let et = if has_rsa_key { "0,1" } else { "0" };
@@ -340,6 +348,7 @@ async fn handle_rtsp_client(
         let mut status_line = "RTSP/1.0 200 OK";
         let mut resp_body: Option<String> = None;
         let mut close_after = false;
+        let had_established_before = session.established;
 
         match method.as_str() {
             "OPTIONS" => {
@@ -522,7 +531,7 @@ async fn handle_rtsp_client(
             }
         }
 
-        if session.established {
+        if session.established || (method == "TEARDOWN" && had_established_before) {
             extra_headers.push(("Session".to_string(), "1".to_string()));
         }
 
@@ -538,6 +547,7 @@ async fn handle_rtsp_client(
             break Err(format!("write error: {e}"));
         }
         if close_after {
+            let _ = write_half.shutdown().await;
             break Ok(());
         }
     };
